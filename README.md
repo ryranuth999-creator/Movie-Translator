@@ -1,0 +1,145 @@
+# Khmer Movie Translator
+
+A local Streamlit app for translating Mandarin movie dialogue into timed Khmer subtitles. FFmpeg extracts the audio, Faster-Whisper transcribes it on the server, and Gemini translates the dialogue. The subtitle editor supports UTF-8 SRT and ASS exports.
+
+## Setup
+
+Use Python 3.11 or newer. From the workspace, run the following commands on Linux or macOS.
+
+```bash
+cd KhmerMovieTranslator
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+test -e .env || cp .env.example .env
+chmod 600 .env
+```
+
+Set `GEMINI_API_KEY` in `.env` or in the server environment. The environment takes precedence. `.env.example` lists the supported settings. The defaults are `WHISPER_MODEL=small`, `WHISPER_DEVICE=cpu`, and `GEMINI_MODEL=gemini-3.5-flash-lite`. Install a system `ffmpeg` or use the executable bundled with `imageio-ffmpeg`. [Gemini API key setup](https://ai.google.dev/gemini-api/docs/api-key)
+
+```bash
+python -m streamlit run app.py --server.address localhost
+```
+
+On Windows PowerShell, create the environment with `py -m venv .venv` and activate it with `.\.venv\Scripts\Activate.ps1`. Use `Copy-Item .env.example .env` if `.env` is missing. Run the install and launch commands with `python` from the active environment.
+
+Open `http://localhost:8501`. The first transcription downloads the selected Whisper model. Use **Settings** to check whether the server has loaded the API key, model, and device.
+
+## Use the app
+
+1. Open **Movie Translator** from the Dashboard and upload an MP4, MKV, or MOV with Mandarin dialogue on its first audio track. Browser playback depends on the codec. H.264 MP4 is a widely supported preview format.
+2. Click **Start translation**. Watch validation, audio extraction, Mandarin recognition, translation, and subtitle generation. Transcription reports completed audio windows and translation reports completed cue batches.
+3. Open the result in **Subtitle Editor**, refine the Khmer text or timing, and save the project or export an SRT. You can also download the generated SRT directly from Movie Translator.
+4. Use **Translation History** to reopen saved projects and failed jobs. After correcting a Gemini error, open the failed job and click **Retry translation**. It resumes after the last saved batch without asking for the video again.
+
+Drafts, attached preview movies, and preferences live in the browser session. Saved projects and retry checkpoints are stored in `output/`. The Streamlit uploader buffers videos in server memory and is configured with a 700 MB upload limit (`server.maxUploadSize` in `.streamlit/config.toml`). [Streamlit upload behavior](https://docs.streamlit.io/knowledge-base/using-streamlit/where-file-uploader-store-when-deleted)
+
+## Subtitle Editor
+
+Search either language, choose a cue, and edit the Khmer text and start and end times. Use **Apply cue** to update the draft and preview. **Add cue** opens a blank cue with an optional Chinese dialogue field. **Merge with next cue** combines both languages and covers the full time range of the two adjacent cues. It uses the next cue in time order even if search hides it.
+
+The editor loads the sample clip or active translated movie when available. Use **Choose preview video** to attach a movie to another project. The player shows Khmer by default and exposes a Chinese caption track when the project includes original dialogue.
+
+**Save project** applies the current edit and writes the complete project to `output/`. Reopen it from the editor or Translation History. **Export SRT** and **Export ASS** download the full draft in UTF-8. ASS uses centisecond timing and the `Noto Sans Khmer` font. Install that font on the playback machine if the player lacks Khmer glyphs.
+
+## Processing and storage
+
+One background worker processes movies for each workspace. FFmpeg and Whisper run locally. Gemini receives text cues and their IDs. API keys are read server-side and are kept out of job records and the UI. The local app binds to `localhost` by default.
+
+The worker stages uploads in private folders under `temp/translation-jobs/` and removes the movie and WAV after transcription or on failure. It recovers interrupted jobs on restart. SQLite stores progress and retry checkpoints under `output/.jobs/`. Successful jobs save timed subtitles to `output/` and clear their retry checkpoints. Failed jobs with a transcript keep it locally so they can resume after a server restart.
+
+## Troubleshooting
+
+| Symptom | What to check |
+| --- | --- |
+| Start translation is disabled | Add `GEMINI_API_KEY` to `.env` or the server environment, reload the page, and select a movie. |
+| Gemini rejects the API key or model | Check `GEMINI_API_KEY`, `GEMINI_MODEL`, and the key's access in Google AI Studio. Open the failed job and retry after correcting the settings. |
+| Gemini reports a rate limit, quota, or network error | Check connectivity or quota, then retry. Previously saved batches are reused. |
+| Gemini reports an HTTP 5xx error | The app retries common temporary server errors up to twice. If the batch still fails, use **Retry translation** to resume. |
+| FFmpeg cannot validate the video | Confirm the upload is complete and has both a video track and an audio track. Choose the Mandarin track as the first audio track before uploading. |
+| Whisper cannot load or CUDA is unavailable | Start with `WHISPER_MODEL=small` and `WHISPER_DEVICE=cpu`. The initial download requires internet access. CUDA needs a supported driver and runtime libraries. |
+| The movie exceeds the upload limit | Increase Streamlit's `server.maxUploadSize` if the machine has enough RAM and disk space. The disk-backed `prepare_video()` API below also accepts a local path. |
+| A job failed before transcription finished | Re-upload the source and start a new job. Retries use the saved transcript once transcription finishes. |
+| Another translator server is using the workspace | Reuse the running server or stop it before starting another one for this project. |
+
+## Movie upload and audio extraction
+
+Run the examples from the project directory. Use a system `ffmpeg` executable or install the Python package that provides the bundled executable. Media preparation requires no AI API credentials.
+
+```bash
+python -m pip install imageio-ffmpeg
+```
+
+Call `prepare_video()` with a local `Path` to read a movie directly from disk. FFmpeg validates that it contains video and audio tracks, obtains the duration in seconds, and extracts the first audio track as mono 16 kHz, 16-bit PCM WAV. Copy the WAV inside the `with` block if you want to keep it.
+
+```python
+from pathlib import Path
+from shutil import copyfile
+
+from core.video_processor import prepare_video
+
+with prepare_video(Path("movie.mkv")) as movie:
+    print(f"Duration: {movie.duration_seconds:.2f} seconds")
+    copyfile(movie.audio_path, "movie.wav")
+```
+
+For uploads, pass a binary stream and its filename. This also accepts non-seekable streams. Provide the byte size if known so incomplete uploads can be detected, and use `max_upload_bytes` to set a size limit. Stream data is written in 1 MiB chunks. The staged video and temporary WAV are removed when the context exits, including on errors. A local path supplied by the caller stays in place.
+
+```python
+from pathlib import Path
+
+from core.video_processor import prepare_video
+
+source = Path("movie.mp4")
+with source.open("rb") as upload:
+    with prepare_video(upload, name=source.name, size=source.stat().st_size) as movie:
+        print(movie.duration_seconds, movie.audio_path)
+```
+
+Invalid upload names, empty uploads, and size violations raise `ValueError`. Unreadable media, missing tracks, or FFmpeg failures raise `services.ffmpeg_service.FFmpegError`. Pass `ffmpeg_binary` to select an executable or `timeout` to limit each FFmpeg command in seconds.
+
+## Mandarin speech recognition
+
+Install the backend dependencies with `python -m pip install -r requirements.txt`. Faster-Whisper downloads the selected model the first time you use it and reuses the cached copy. Recognition runs locally and requires no Gemini API key.
+
+```python
+import json
+from dataclasses import asdict
+from pathlib import Path
+
+from core.speech_recognition import recognize_mandarin
+
+segments = recognize_mandarin(Path("movie.wav"), model_name="small", device="cpu")
+print(json.dumps([asdict(segment) for segment in segments], ensure_ascii=False, indent=2))
+```
+
+Each segment has a one-based `segment_id`, `start_time` and `end_time` in seconds from the start of the file, and `chinese_text`. Recognition uses Whisper's `zh` language setting and Silero VAD. It reads audio in 120-second windows with short overlaps and uses word timestamps to join dialogue across windows. Pass `chunk_seconds` to change the window length.
+
+Select `small`, `medium`, or `large-v3`. Use `device="cpu"` for INT8 or `device="cuda"` for FP16 on a compatible NVIDIA GPU. Check the CUDA, cuBLAS, and cuDNN requirements for your installed CTranslate2 version before selecting CUDA. [Faster-Whisper GPU setup](https://github.com/SYSTRAN/faster-whisper#gpu)
+
+For an MP4, MKV, or MOV, run recognition inside the media preparation context so the temporary WAV remains available during transcription.
+
+```python
+from pathlib import Path
+
+from core.speech_recognition import recognize_mandarin
+from core.video_processor import prepare_video
+
+with prepare_video(Path("movie.mp4")) as movie:
+    segments = recognize_mandarin(movie.audio_path, model_name="medium", device="cpu")
+    print(f"{len(segments)} dialogue segments in {movie.duration_seconds:.1f} seconds")
+```
+
+Direct audio input must be an uncompressed 16 kHz mono, 16-bit PCM WAV. Catch `services.whisper_service.WhisperError` for missing or invalid audio, no detected speech, unavailable devices, model loading failures, and inference failures.
+
+## Tests
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+Run `python -m unittest discover -s tests -p 'test_video_processing.py' -v` for media tests only. The tests generate MP4, MKV, and MOV fixtures using FFmpeg and check duration detection, WAV format, stream validation, and cleanup. The full suite also covers demo progress and session isolation, translation batch handling, cue validation, Khmer SRT round trips, and local project history. It requires no API key.
+
+Run `python -m unittest discover -s tests -p 'test_speech_recognition.py' -v` for speech tests only. The tests simulate model responses to verify Mandarin settings, VAD options, timestamp offsets and boundary handling, CPU and CUDA configuration, and error handling. They require no model downloads. To check real recognition and timing, run the CPU example against a WAV containing clear Mandarin dialogue.
+
+Run `python -m unittest discover -s tests -p 'test_translation_workflow.py' -v` to test upload validation, FFmpeg extraction, retry after a simulated Gemini failure, restart recovery, cleanup, saved history, editing, and Unicode SRT export. The workflow tests simulate recognition results and Gemini HTTP responses. For a live test, configure your Gemini key and translate a short Mandarin clip in the app.

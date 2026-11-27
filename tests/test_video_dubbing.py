@@ -1,0 +1,304 @@
+import base64
+import io
+import subprocess
+import wave
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest import SkipTest, TestCase
+from unittest.mock import patch
+
+import numpy as np
+from google.genai.errors import ClientError, ServerError
+
+from config.settings import Settings
+from core.audio_extractor import get_video_duration
+from core.video_dubber import _normalize_cue_loudness, _trim_silence, dub_video, estimate_pitch_hz
+from models.subtitle_model import Subtitle
+from services.ffmpeg_service import FFmpegError, build_crop_filter, crop_video, resolve_ffmpeg, trim_video
+from services.tts_service import GeminiTTSService, TTSError
+
+
+def make_sine_wav(seconds: float = 0.6, sample_rate: int = 24_000, freq: float = 440.0) -> bytes:
+    t = np.linspace(0.0, seconds, int(sample_rate * seconds), endpoint=False, dtype=np.float32)
+    samples = (np.sin(2.0 * np.pi * freq * t) * 12000.0).astype("<i2")
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(sample_rate)
+        wav.writeframes(samples.tobytes())
+    return buffer.getvalue()
+
+
+class VideoDubbingTests(TestCase):
+    @classmethod
+    def setUpClass(cls):
+        try:
+            ffmpeg = resolve_ffmpeg()
+        except FFmpegError as exc:
+            raise SkipTest(str(exc)) from exc
+        fixtures = Path(cls.enterClassContext(TemporaryDirectory()))
+        cls.movie = fixtures / "fixture.mp4"
+        subprocess.run(
+            [
+                ffmpeg, "-v", "error", "-f", "lavfi", "-i", "color=s=96x64:r=10:d=3",
+                "-f", "lavfi", "-i", "sine=frequency=220:d=3",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", str(cls.movie),
+            ],
+            check=True,
+        )
+
+    @patch("services.tts_service.sleep")
+    @patch("google.genai.Client")
+    def test_gemini_tts_decodes_wav_retries_503_and_wraps_raw_pcm(self, client, sleep):
+        wav_bytes = make_sine_wav(0.2)
+        create = client.return_value.interactions.create
+        create.side_effect = [
+            ServerError(503, {}),
+            SimpleNamespace(output_audio=SimpleNamespace(data=base64.b64encode(wav_bytes).decode("ascii"))),
+        ]
+        service = GeminiTTSService("test-key", "gemini-3.8-flash-lite-tts")
+
+        result = service.synthesize("សួស្តី", "Kore")
+        self.assertEqual(result, wav_bytes)
+        self.assertEqual(create.call_count, 2)
+        sleep.assert_called_once()
+
+        raw_pcm = b"\x00\x01" * 2400
+        create.side_effect = [
+            SimpleNamespace(output_audio=SimpleNamespace(data=base64.b64encode(raw_pcm).decode("ascii"))),
+        ]
+        wrapped = service.synthesize("អរគុណ", "Puck")
+        self.assertEqual(wrapped[:4], b"RIFF")
+        self.assertEqual(wrapped[8:12], b"WAVE")
+
+        create.side_effect = ClientError(401, {"error": {"message": "secret test-key detail"}})
+        with self.assertRaisesRegex(TTSError, "HTTP 401") as raised:
+            service.synthesize("សួស្តី", "Kore")
+        self.assertNotIn("test-key", str(raised.exception))
+
+    def test_dub_video_exports_mp4_with_background_and_replace_modes(self):
+        cues = (
+            Subtitle(200, 900, "សួស្តីអ្នកទាំងអស់គ្នា", "Hello everyone"),
+            Subtitle(1700, 2600, "តោះទៅផ្ទះវិញ", "Let us go home"),
+        )
+        progress = []
+        seen_calls = []
+
+        def fake_tts(text: str, voice: str) -> bytes:
+            seen_calls.append((text, voice))
+            # Make second cue slightly longer than slot to exercise tempo adjustment
+            return make_sine_wav(seconds=1.8 if len(seen_calls) == 2 else 0.7)
+
+        with TemporaryDirectory() as directory:
+            out_mix = Path(directory) / "dubbed_mix.mp4"
+            dub_video(
+                self.movie,
+                self.movie.name,
+                cues,
+                out_mix,
+                Settings(),
+                voice="Puck",
+                keep_background_audio=True,
+                synthesize=fake_tts,
+                report=lambda fraction, detail: progress.append((fraction, detail)),
+            )
+            self.assertTrue(out_mix.is_file())
+            self.assertGreater(out_mix.stat().st_size, 0)
+            self.assertGreater(get_video_duration(out_mix, "mp4"), 2.5)
+            self.assertEqual(progress[-1][0], 1.0)
+            self.assertEqual(sorted(seen_calls), sorted([("សួស្តីអ្នកទាំងអស់គ្នា", "Puck"), ("តោះទៅផ្ទះវិញ", "Puck")]))
+
+            # Verify TTS cache avoids re-synthesizing identical cues on re-export
+            cache_dir = Path(directory) / "tts-cache"
+            calls = []
+
+            def counting_tts(text: str, voice: str) -> bytes:
+                calls.append((text, voice))
+                return make_sine_wav(0.5)
+
+            dub_video(self.movie, self.movie.name, cues, Path(directory) / "c1.mp4", Settings(), cache_dir=cache_dir, synthesize=counting_tts)
+            dub_video(self.movie, self.movie.name, cues, Path(directory) / "c2.mp4", Settings(), cache_dir=cache_dir, synthesize=counting_tts)
+            self.assertEqual(len(calls), 2)
+
+            # Verify back-to-back cues (<= 250 ms gap) merge into one TTS segment
+            tight_cues = (
+                Subtitle(100, 900, "សួស្តី", "Hi"),
+                Subtitle(950, 1800, "សុខសប្បាយទេ?", "How are you?"),
+            )
+            merged_calls = []
+            dub_video(
+                self.movie, self.movie.name, tight_cues, Path(directory) / "merged.mp4", Settings(),
+                synthesize=lambda text, voice: (merged_calls.append(text), make_sine_wav(0.6))[1],
+            )
+            self.assertEqual(merged_calls, ["សួស្តី សុខសប្បាយទេ?"])
+
+            # Verify empty/unpronounceable cues are skipped cleanly without aborting the export
+            mixed_cues = (
+                Subtitle(100, 900, "骗子！", "骗子！"),
+                Subtitle(1700, 2600, "សួស្តី", "Hello"),
+            )
+            dub_video(
+                self.movie, self.movie.name, mixed_cues, Path(directory) / "skipped.mp4", Settings(),
+                synthesize=lambda text, voice: b"" if text == "骗子！" else make_sine_wav(0.5),
+            )
+            self.assertTrue((Path(directory) / "skipped.mp4").is_file())
+
+    def test_auto_character_voice_tracking_separates_male_and_female_speakers(self):
+        # Verify pitch estimator distinguishes male (~120 Hz) vs female (~220 Hz)
+        sr = 16_000
+        t = np.linspace(0.0, 0.8, int(sr * 0.8), endpoint=False, dtype=np.float32)
+        male_sig = (np.sin(2.0 * np.pi * 120.0 * t) * 0.4).astype(np.float32)
+        female_sig = (np.sin(2.0 * np.pi * 220.0 * t) * 0.4).astype(np.float32)
+        self.assertLess(estimate_pitch_hz(male_sig, sr), 150.0)
+        self.assertGreater(estimate_pitch_hz(female_sig, sr), 190.0)
+
+        # Build a 2s video: 0-1s at 120 Hz (male), 1-2s at 220 Hz (female)
+        ffmpeg = resolve_ffmpeg()
+        with TemporaryDirectory() as directory:
+            dual_wav = Path(directory) / "dual.wav"
+            combined = np.concatenate([male_sig, np.zeros(int(sr * 0.2), dtype=np.float32), female_sig])
+            with wave.open(str(dual_wav), "wb") as w:
+                w.setnchannels(1)
+                w.setsampwidth(2)
+                w.setframerate(sr)
+                w.writeframes((combined * 30000.0).astype("<i2").tobytes())
+            dual_mp4 = Path(directory) / "dual.mp4"
+            subprocess.run(
+                [
+                    ffmpeg, "-v", "error", "-f", "lavfi", "-i", "color=s=96x64:r=10:d=2",
+                    "-i", str(dual_wav), "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+                    "-shortest", str(dual_mp4),
+                ],
+                check=True,
+            )
+
+            cues = (
+                Subtitle(0, 800, "សួស្តីបងស្រី", "Hi sister"),
+                Subtitle(1000, 1800, "សួស្តីប្អូនប្រុស", "Hi brother"),
+            )
+            assigned = []
+            dub_video(
+                dual_mp4,
+                dual_mp4.name,
+                cues,
+                Path(directory) / "auto.mp4",
+                Settings(),
+                voice="auto",
+                synthesize=lambda text, voice: (assigned.append((text, voice)), make_sine_wav(0.4))[1],
+            )
+            self.assertEqual(
+                sorted(assigned),
+                sorted([("សួស្តីបងស្រី", "km-KH-PisethNeural"), ("សួស្តីប្អូនប្រុស", "km-KH-SreymomNeural")]),
+            )
+
+            # Verify 4 distinct characters (2 males + 2 females) get 4 unique consistent Khmer voices
+            freqs = (105.0, 150.0, 195.0, 265.0, 105.0, 265.0)
+            segs = []
+            for f in freqs:
+                tt = np.linspace(0.0, 0.45, int(sr * 0.45), endpoint=False, dtype=np.float32)
+                segs.append((np.sin(2.0 * np.pi * f * tt) * 0.4).astype(np.float32))
+                segs.append(np.zeros(int(sr * 0.15), dtype=np.float32))
+            cast_wav = Path(directory) / "cast.wav"
+            with wave.open(str(cast_wav), "wb") as w:
+                w.setnchannels(1)
+                w.setsampwidth(2)
+                w.setframerate(sr)
+                w.writeframes((np.concatenate(segs) * 30000.0).astype("<i2").tobytes())
+            cast_mp4 = Path(directory) / "cast.mp4"
+            subprocess.run(
+                [
+                    ffmpeg, "-v", "error", "-f", "lavfi", "-i", "color=s=96x64:r=10:d=4",
+                    "-i", str(cast_wav), "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+                    "-shortest", str(cast_mp4),
+                ],
+                check=True,
+            )
+            cast_cues = tuple(
+                Subtitle(i * 600, i * 600 + 450, f"ប្រយោគទី {i + 1}", f"Line {i + 1}")
+                for i in range(len(freqs))
+            )
+            cast_voices: dict[str, str] = {}
+            dub_video(
+                cast_mp4,
+                cast_mp4.name,
+                cast_cues,
+                Path(directory) / "cast_auto.mp4",
+                Settings(),
+                voice="auto",
+                synthesize=lambda text, voice: (cast_voices.setdefault(text, voice), make_sine_wav(0.35))[1],
+            )
+            self.assertEqual(len(set(cast_voices.values())), 4)
+            # Same character speaking again keeps the exact same voice profile
+            self.assertEqual(cast_voices["ប្រយោគទី 1"], cast_voices["ប្រយោគទី 5"])
+            self.assertEqual(cast_voices["ប្រយោគទី 4"], cast_voices["ប្រយោគទី 6"])
+
+            # Also verify BinaryIO upload stream and Replace completely mode
+            out_replace = Path(directory) / "dubbed_replace.mp4"
+            dub_video(
+                io.BytesIO(self.movie.read_bytes()),
+                "upload.mp4",
+                cues,
+                out_replace,
+                Settings(),
+                voice="Kore",
+                keep_background_audio=False,
+                synthesize=lambda text, voice: make_sine_wav(0.5),
+            )
+            self.assertTrue(out_replace.is_file())
+            self.assertGreater(get_video_duration(out_replace, "mp4"), 2.5)
+
+    def test_trim_silence_removes_tts_leading_and_trailing_padding(self):
+        sr = 24_000
+        silence = np.zeros(int(sr * 0.3), dtype=np.float32)
+        tone = (np.sin(2.0 * np.pi * 440.0 * np.linspace(0, 0.4, int(sr * 0.4), endpoint=False)) * 0.5).astype(np.float32)
+        padded = np.concatenate([silence, tone, silence])
+        trimmed = _trim_silence(padded, sr)
+        self.assertLess(len(trimmed), int(sr * 0.5))
+        self.assertGreaterEqual(len(trimmed), len(tone))
+
+        quiet = tone * 0.15
+        loud = tone * 1.4
+        norm_q = _normalize_cue_loudness(quiet)
+        norm_l = _normalize_cue_loudness(loud)
+        rms_q = float(np.sqrt(np.mean(norm_q * norm_q)))
+        rms_l = float(np.sqrt(np.mean(norm_l * norm_l)))
+        self.assertAlmostEqual(rms_q, rms_l, delta=0.04)
+
+    def test_crop_video_and_dub_video_with_crop_shrink_frame_dimensions(self):
+        import av
+
+        self.assertIsNone(build_crop_filter(0, 0, 0, 0))
+        with self.assertRaises(ValueError):
+            build_crop_filter(50, 50, 0, 0)
+
+        with TemporaryDirectory() as directory:
+            cropped = Path(directory) / "cropped.mp4"
+            crop_video(self.movie, cropped, top_pct=10, bottom_pct=15, left_pct=10, right_pct=10)
+            with av.open(str(cropped)) as container:
+                stream = container.streams.video[0]
+                self.assertLess(stream.width, 96)
+                self.assertLess(stream.height, 64)
+
+            dubbed_cropped = Path(directory) / "dubbed_cropped.mp4"
+            dub_video(
+                self.movie,
+                self.movie.name,
+                (Subtitle(200, 1200, "សួស្តី", "Hi"),),
+                dubbed_cropped,
+                Settings(),
+                voice="km-KH-SreymomNeural",
+                crop=(10, 20, 0, 0),
+                synthesize=lambda text, voice: make_sine_wav(0.5),
+            )
+            with av.open(str(dubbed_cropped)) as container:
+                stream = container.streams.video[0]
+                self.assertEqual(stream.width, 96)
+                self.assertLess(stream.height, 64)
+
+            trimmed = Path(directory) / "trimmed.mp4"
+            trim_video(self.movie, trimmed, start_seconds=0.5, end_seconds=2.0)
+            trimmed_duration = get_video_duration(trimmed, "mp4")
+            self.assertGreater(trimmed_duration, 1.2)
+            self.assertLess(trimmed_duration, 1.8)
