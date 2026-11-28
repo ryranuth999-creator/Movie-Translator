@@ -4,12 +4,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
 
-from config.settings import TEMP_DIR, TRANSLATION_PROMPT, UPLOAD_DIR, Settings
+from config.settings import OUTPUT_DIR, TEMP_DIR, UPLOAD_DIR, Settings
 from core.audio_extractor import extract_audio, get_video_duration
 from core.speech_recognition import recognize_speech
-from core.translator import translate_subtitles
+from core.translator import translate_with_gemini
 from models.subtitle_model import SubtitleProject
-from services.gemini_service import GeminiService
 from utils.file_manager import new_project, save_project, stage_upload, temporary_folder
 from utils.validators import validate_video
 
@@ -80,17 +79,10 @@ def process_video(
 
     if detected_language != "km":
         report(0.55, "Translating dialogue into Khmer…")
-        prompt = TRANSLATION_PROMPT.read_text(encoding="utf-8")
-        service = GeminiService(settings.gemini_api_key, settings.gemini_model, prompt)
-        try:
-            subtitles = translate_subtitles(
-                subtitles,
-                detected_language,
-                service.translate,
-                lambda fraction: report(0.55 + 0.4 * fraction, "Translating dialogue into Khmer…"),
-            )
-        finally:
-            service.close()
+        subtitles = translate_with_gemini(
+            subtitles, detected_language, settings, OUTPUT_DIR / ".cache" / "translation",
+            lambda fraction: report(0.55 + 0.4 * fraction, "Translating dialogue into Khmer…"),
+        )
 
     project = save_project(new_project(name, subtitles, detected_language))
     report(1.0, "Khmer subtitles are ready.")

@@ -10,13 +10,13 @@ from uuid import UUID
 from filelock import FileLock
 from filelock import Timeout as LockTimeout
 
-from config.settings import TRANSLATION_PROMPT, Settings, language_label, normalize_source_language
+from config.settings import Settings, language_label, normalize_source_language
 from core.job_store import ACTIVE, JobStore, TranslationJob
 from core.speech_recognition import recognize_speech
-from core.translator import translate_subtitles
+from core.translator import translate_with_gemini
 from core.video_processor import prepare_video
 from services.ffmpeg_service import FFmpegError
-from services.gemini_service import GeminiError, GeminiService
+from services.gemini_service import GeminiError
 from services.whisper_service import WhisperError
 from utils.file_manager import load_project, new_project, save_project, stage_upload
 from utils.validators import validate_video
@@ -134,18 +134,15 @@ class TranslationJobs:
             transcript, completed = self.store.read_checkpoint(identifier)
             if not transcript:
                 raise ValueError("Whisper detected no speech. Try a video with clear dialogue.")
-            if len(completed) < len(transcript):
+            if resolved_language == "km":
+                completed = transcript
+            elif len(completed) < len(transcript):
                 report("translate", len(completed) / len(transcript), f"{len(completed):,} of {len(transcript):,} cues translated")
-                prompt = TRANSLATION_PROMPT.read_text(encoding="utf-8")
-                service = GeminiService(settings.gemini_api_key, settings.gemini_model, prompt)
-                try:
-                    completed = translate_subtitles(
-                        transcript, resolved_language, service.translate,
-                        lambda portion: report("translate", portion, f"{round(portion * len(transcript)):,} of {len(transcript):,} cues translated"),
-                        completed=completed, checkpoint=lambda cues: self.store.checkpoint(identifier, translated=cues),
-                    )
-                finally:
-                    service.close()
+                completed = translate_with_gemini(
+                    transcript, resolved_language, settings, self.output_dir / ".cache" / "translation",
+                    lambda portion: report("translate", portion, f"{round(portion * len(transcript)):,} of {len(transcript):,} cues translated"),
+                    completed=completed, checkpoint=lambda cues: self.store.checkpoint(identifier, translated=cues),
+                )
             report("subtitles", 0, "Saving the timed subtitles and translation history")
             try:
                 load_project(identifier, self.output_dir)

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import ctypes
+import sys
 import wave
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
@@ -36,6 +38,19 @@ class _WindowSegment(SpeechSegment):
     continues_right: bool = False
 
 
+def _preload_venv_cuda_libs() -> None:
+    """Load pip-installed NVIDIA cuBLAS/cuDNN shared libraries so CTranslate2 finds them without LD_LIBRARY_PATH."""
+    nvidia_root = Path(sys.prefix) / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages" / "nvidia"
+    if not nvidia_root.is_dir():
+        return
+    for pattern in ("cublas/lib/libcublasLt.so.12", "cublas/lib/libcublas.so.12", "cudnn/lib/libcudnn*.so.9"):
+        for lib_path in sorted(nvidia_root.glob(pattern)):
+            try:
+                ctypes.CDLL(str(lib_path), mode=ctypes.RTLD_GLOBAL)
+            except OSError:
+                continue
+
+
 @lru_cache(maxsize=1)
 def load_model(model_name: str, device: str) -> WhisperModel:
     try:
@@ -43,6 +58,9 @@ def load_model(model_name: str, device: str) -> WhisperModel:
         from faster_whisper import WhisperModel
     except ImportError as exc:
         raise WhisperError("Install faster-whisper and its dependencies before transcribing audio.") from exc
+
+    if device in {"cuda", "auto"}:
+        _preload_venv_cuda_libs()
 
     if device == "cuda":
         try:
@@ -167,7 +185,7 @@ def _transcribe_windows(
                 samples,
                 language=detected_language,
                 task="transcribe",
-                beam_size=5,
+                beam_size=2 if device == "cpu" else 5,
                 condition_on_previous_text=False,
                 no_speech_threshold=0.75,
                 log_prob_threshold=-1.2,

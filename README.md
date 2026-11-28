@@ -27,8 +27,8 @@ Open `http://localhost:8501`. The first transcription downloads the selected Whi
 
 ## Use the app
 
-1. Open **Movie Translator** from the Dashboard and upload an MP4, MKV, or MOV with Mandarin dialogue on its first audio track. Browser playback depends on the codec. H.264 MP4 is a widely supported preview format.
-2. Click **Start translation**. Watch validation, audio extraction, Mandarin recognition, translation, and subtitle generation. Transcription reports completed audio windows and translation reports completed cue batches.
+1. Open **Movie Translator** from the Dashboard and upload an MP4, MKV, MOV, WebM, or AVI with dialogue on its first audio track. Select the source language or use auto-detect. Browser playback depends on the codec. H.264 MP4 is a widely supported preview format.
+2. Click **AI Translation**. Transcription reports completed audio windows and translation reports completed cue batches.
 3. Open the result in **Subtitle Editor**, refine the Khmer text or timing, and save the project or export an SRT. You can also download the generated SRT directly from Movie Translator.
 4. Use **Translation History** to reopen saved projects and failed jobs. After correcting a Gemini error, open the failed job and click **Retry translation**. It resumes after the last saved batch without asking for the video again.
 
@@ -42,11 +42,30 @@ The editor loads the sample clip or active translated movie when available. Use 
 
 **Save project** applies the current edit and writes the complete project to `output/`. Reopen it from the editor or Translation History. **Export SRT** and **Export ASS** download the full draft in UTF-8. ASS uses centisecond timing and the `Noto Sans Khmer` font. Install that font on the playback machine if the player lacks Khmer glyphs.
 
+## Khmer dubbing and MP4 export
+
+Open **Audio Dub** in Movie Translator to choose a Khmer voice and set the original-audio and Khmer voice levels. Click **AI Dub (Speak Khmer)** and download the result with **Export MP4**. In Subtitle Editor, **Export Khmer-dubbed video** can use the current draft and an attached movie.
+
+Named Gemini voices use one voice per synthesis request. **Auto Gemini voices** and the free Edge auto option estimate recurring voices from source pitch and can misidentify speakers in noisy or overlapping audio. Use **Voice overrides** to assign the same named voice to a character's cues, for example `1, 3-5 = Kore` and `2, 6 = Puck`. The export keeps overlaps that are present in the subtitle timing, limits acceleration to 1.25×, and reports dialogue that needs nearby time or could not fit. Edit a listed cue and export again to retry it with the new text or timing.
+
+**Pause** stops scheduling new segments and saves results as active calls finish. Open the same project to **Resume** after a pause or server restart. **Retry failed segments** reuses valid completed audio and continues pending requests. **Cancel** keeps reusable generated audio and discards the saved job input. An existing MP4 stays available until a successful export replaces it.
+
 ## Processing and storage
 
-One background worker processes movies for each workspace. FFmpeg and Whisper run locally. Gemini receives text cues and their IDs. API keys are read server-side and are kept out of job records and the UI. The local app binds to `localhost` by default.
+Translation and dubbing each run in a background worker. Translation sends up to 16 target cues per request with neighboring source dialogue for context. FFmpeg and Whisper run locally. Gemini receives text, cue IDs, and timings. API keys are read server-side. The local app binds to `localhost` by default.
 
-The worker stages uploads in private folders under `temp/translation-jobs/` and removes the movie and WAV after transcription or on failure. It recovers interrupted jobs on restart. SQLite stores progress and retry checkpoints under `output/.jobs/`. Successful jobs save timed subtitles to `output/` and clear their retry checkpoints. Failed jobs with a transcript keep it locally so they can resume after a server restart.
+SQLite stores translation and dubbing status under `output/.jobs/`. Successful translations save timed subtitles in `output/` and preserve the source in `output/videos/`. A failed translation can resume once it has a transcript. Dubbing keeps its private source input under `temp/dub-inputs/` until completion or cancellation. Persist `output/` and `temp/dub-inputs/` if moving the app or using a container.
+
+Audio and translation caches are stored in `output/.cache/`. Changing a voice or model produces a new audio cache entry. Changing subtitle text regenerates the affected grouped speech, and changing volumes reuses speech. Each project can resume from its saved audio even when some cache entries need repair.
+
+Set these values in `.env` or the server environment. Use the Gemini project limits shown in AI Studio when choosing a request rate. Google applies additional token and daily quotas. [Gemini rate limits](https://ai.google.dev/gemini-api/docs/rate-limits)
+
+| Setting | Default |
+| --- | --- |
+| `GEMINI_TTS_WORKERS` | 2 |
+| `GEMINI_TTS_RPM` | 12 requests/min |
+| `GEMINI_TRANSLATION_WORKERS` | 2 |
+| `GEMINI_TRANSLATION_RPM` | 30 requests/min |
 
 ## Troubleshooting
 

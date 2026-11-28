@@ -3,6 +3,7 @@ import json
 import sqlite3
 import subprocess
 import wave
+from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
@@ -45,7 +46,7 @@ class TranslationWorkflowTests(TestCase):
         self.temp = self.root / "temp"
         self.worker = TranslationJobs(self.output, self.temp)
         self.addCleanup(lambda: self.worker.close())
-        self.settings = Settings(gemini_api_key="test-key", gemini_model="test-model")
+        self.settings = Settings(gemini_api_key="test-key", gemini_model="test-model", gemini_translation_rpm=60_000)
 
     def wait_for(self, identifier, status):
         deadline = monotonic() + 10
@@ -66,10 +67,12 @@ class TranslationWorkflowTests(TestCase):
             body = json.loads(request.content)
             payload = json.loads(body["contents"][0]["parts"][0]["text"])
             self.assertEqual(payload["source_language"], "zh")
-            self.assertEqual(set(payload), {"source_language", "cues"})
+            self.assertEqual(set(payload), {"source_language", "cues", "scene_context"})
             ids = [item["id"] for item in payload["cues"]]
+            self.assertTrue(all(item["end_ms"] > item["start_ms"] for item in payload["cues"]))
+            self.assertFalse(set(ids) & {item["id"] for item in payload["scene_context"]})
             requests.append(ids)
-            if reject_second_batch and ids[0] == 25:
+            if reject_second_batch and ids[0] == 17:
                 return httpx.Response(429, json={"error": {
                     "code": 429, "message": "private provider detail test-key per day limit", "status": "RESOURCE_EXHAUSTED",
                 }})
@@ -98,14 +101,15 @@ class TranslationWorkflowTests(TestCase):
             self.assertIn("quota", failed.error)
             self.assertNotIn("test-key", failed.error)
             self.assertEqual(list(self.worker.media_dir.iterdir()), [])
-            self.assertEqual(len(self.worker.store.read_checkpoint(identifier)[1]), 24)
+            self.assertEqual(len(self.worker.store.read_checkpoint(identifier)[1]), 16)
             self.worker.close()
             self.worker = TranslationJobs(self.output, self.temp)
             reject_second_batch = False
             self.worker.retry(identifier, self.settings)
             self.wait_for(identifier, "Completed")
             recognition.assert_called_once()
-        self.assertEqual(requests, [list(range(1, 25)), [25], [25]])
+        self.assertEqual(requests[:2].count(list(range(1, 17))), 1)
+        self.assertEqual(requests.count(list(range(17, 26))), 2)
         self.assertEqual(self.worker.store.read_checkpoint(identifier), ((), ()))
         project = load_project(identifier, self.output)
         self.assertEqual(project.subtitles[0], Subtitle(0, 90, "សួស្តី ខ្មែរ", "对白 0"))
@@ -117,7 +121,7 @@ class TranslationWorkflowTests(TestCase):
         exported = import_srt(generate_srt(edited.project.subtitles).encode("utf-8"))
         self.assertEqual(exported[0], Subtitle(0, 190, "សួស្តី ខ្មែរ\nសួស្តី ខ្មែរ"))
         self.assertEqual(load_project(identifier, self.output), edited.project)
-        with sqlite3.connect(self.worker.store.path) as db:
+        with closing(sqlite3.connect(self.worker.store.path)) as db, db:
             self.assertNotIn("test-key", str(db.execute("SELECT * FROM jobs").fetchall()))
 
     def test_invalid_movie_fails_validation_and_cleans_up(self):
@@ -222,7 +226,7 @@ class TranslationWorkflowTests(TestCase):
         legacy_dir = self.root / "legacy-jobs"
         legacy_dir.mkdir()
         legacy_db = legacy_dir / "translations.sqlite3"
-        with sqlite3.connect(legacy_db) as db:
+        with closing(sqlite3.connect(legacy_db)) as db, db:
             db.execute("""CREATE TABLE jobs (
                 id TEXT PRIMARY KEY, name TEXT NOT NULL, created_at TEXT NOT NULL,
                 status TEXT NOT NULL, stage TEXT NOT NULL, progress REAL NOT NULL,

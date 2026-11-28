@@ -14,6 +14,7 @@ from frontend.components import (
     khmer_dub_exporter,
     page_heading,
     project_labels,
+    render_video_player,
     saved_source_video,
     subtitle_frame,
     workspace,
@@ -76,7 +77,7 @@ def movie_preview(project_key: str, job: DemoJob | None, draft: Draft, cue: Subt
     seek_key = f"editor_seek_{project_key}"
     if st.button("Jump to cue", icon=":material/skip_next:", disabled=cue is None):
         st.session_state[seek_key] = cue.start_ms // 1000
-    st.video(video, format=mime, subtitles=tracks or None, start_time=st.session_state.get(seek_key, 0))
+    render_video_player(video, format=mime, subtitles=tracks or None, start_time=st.session_state.get(seek_key, 0))
     st.caption("The player uses the draft. Use the caption menu to switch tracks.")
 
 

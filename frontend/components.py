@@ -1,8 +1,11 @@
 from collections import Counter
 from dataclasses import replace
+from hashlib import sha256
 from html import escape
 import io
+import os
 from pathlib import Path
+import re
 from sqlite3 import Error as DatabaseError
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -13,13 +16,15 @@ from PIL import Image
 import streamlit as st
 
 from config.settings import KHMER_VOICES, OUTPUT_DIR, TEMP_DIR, Settings, language_label, normalize_source_language
+from core.dub_store import DUB_ACTIVE, DUB_RESUMABLE, DubJob
+from core.dubbing_jobs import DubbingWorker
 from core.job_store import ACTIVE, JobStore, TranslationJob
 from core.subtitle_generator import generate_ass, generate_srt
 from core.translation_jobs import TranslationJobs
-from core.video_dubber import DubbingWorker
 from frontend.demo import DemoJob, DemoPreferences, DemoWorkspace
 from models.subtitle_model import Subtitle
 from services.ffmpeg_service import FFmpegError, crop_video, trim_video
+from services.local_media_server import LocalMediaServer
 from services.tts_service import TTSError, is_edge_voice
 from utils.file_manager import delete_project, normalize_renamed_filename, rename_project, stage_upload, temporary_folder
 from utils.time_formatter import format_timestamp
@@ -39,6 +44,150 @@ VIDEO_TYPES = {
     "mkv": "video/x-matroska",
     "avi": "video/x-msvideo",
 }
+_STATIC_MEDIA_DIR = Path(__file__).resolve().parents[1] / "static" / "_media"
+_UPLOAD_CACHE_DIR = TEMP_DIR / "playback-cache"
+_MAX_STATIC_MEDIA_FILES = 8
+_MAX_UPLOAD_CACHE_FILES = 4
+# Streamlit's /app/static/ endpoint returns 404 for files > 200 MB (MAX_APP_STATIC_FILE_SIZE).
+_STATIC_SERVING_MAX_BYTES = 195 * 1024 * 1024
+
+
+@st.cache_resource
+def _local_media_server() -> LocalMediaServer | None:
+    try:
+        return LocalMediaServer()
+    except OSError:
+        return None
+
+
+def _prune_dir(directory: Path, max_files: int, keep: Path | None = None) -> None:
+    if not directory.is_dir():
+        return
+    entries = [p for p in directory.iterdir() if p.is_file()]
+    if len(entries) <= max_files:
+        return
+    entries.sort(key=lambda p: p.stat().st_mtime_ns, reverse=True)
+    for stale in entries[max_files:]:
+        if keep is not None and stale == keep:
+            continue
+        try:
+            stale.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _can_use_local_media_server() -> bool:
+    """Only use the loopback Range server when serving a browser on this machine (not cloud hosts)."""
+    if os.environ.get("STREAMLIT_SHARING_MODE") or os.environ.get("SPACE_ID"):
+        return False
+    try:
+        host = str(st.context.headers.get("host", "") or "").strip().lower()
+    except Exception:
+        host = ""
+    if host and not host.startswith(("localhost", "127.0.0.1", "[::1]")):
+        return False
+    return True
+
+
+def _url_for_local_video(path: Path) -> str | Path:
+    """Return a fast streaming URL for a local video Path, handling files >200 MB seamlessly."""
+    try:
+        stat = path.stat()
+    except OSError:
+        return path
+
+    if stat.st_size <= _STATIC_SERVING_MAX_BYTES:
+        try:
+            _STATIC_MEDIA_DIR.mkdir(parents=True, exist_ok=True)
+            suffix = path.suffix.lower() or ".mp4"
+            digest = sha256(f"{path.resolve()}|{stat.st_mtime_ns}|{stat.st_size}".encode("utf-8")).hexdigest()[:16]
+            target = _STATIC_MEDIA_DIR / f"f_{digest}{suffix}"
+            if not target.exists():
+                os.link(path, target)
+                _prune_dir(_STATIC_MEDIA_DIR, _MAX_STATIC_MEDIA_FILES, keep=target)
+            return f"/app/static/_media/{target.name}"
+        except OSError:
+            pass
+
+    if _can_use_local_media_server():
+        server = _local_media_server()
+        if server is not None:
+            try:
+                return server.register(path)
+            except OSError:
+                pass
+    return path
+
+
+def stage_video_for_playback(video: object | None) -> tuple[str | object | None, Path | None]:
+    """Return a fast streaming URL (no RAM copy, no 200 MB cap) plus local disk Path."""
+    if video is None:
+        return None, None
+
+    if isinstance(video, Path):
+        if not video.is_file():
+            return video, None
+        return _url_for_local_video(video), video
+
+    if hasattr(video, "name") and hasattr(video, "read"):
+        try:
+            _UPLOAD_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            return video, None
+        suffix = Path(str(video.name)).suffix.lower() or ".mp4"
+        size = int(getattr(video, "size", 0) or 0)
+        digest = sha256(f"{video.name}|{size}".encode("utf-8")).hexdigest()[:16]
+        target = _UPLOAD_CACHE_DIR / f"u_{digest}{suffix}"
+        if not target.exists() or (size > 0 and target.stat().st_size != size):
+            tmp = _UPLOAD_CACHE_DIR / f".tmp_{digest}_{uuid4().hex[:6]}{suffix}"
+            try:
+                pos = video.tell() if hasattr(video, "tell") else None
+                if hasattr(video, "seek"):
+                    video.seek(0)
+                with tmp.open("wb") as out:
+                    while chunk := video.read(1024 * 1024):
+                        out.write(chunk)
+                if pos is not None and hasattr(video, "seek"):
+                    video.seek(pos)
+                tmp.replace(target)
+                _prune_dir(_UPLOAD_CACHE_DIR, _MAX_UPLOAD_CACHE_FILES, keep=target)
+            except OSError:
+                tmp.unlink(missing_ok=True)
+                return video, None
+        return _url_for_local_video(target), target
+
+    return video, None
+
+
+def render_video_player(
+    video: object | None,
+    *,
+    format: str | None = None,
+    subtitles: object = None,
+    start_time: int = 0,
+) -> None:
+    """Render st.video via static file serving when possible so large MP4s never stall reruns."""
+    if video is None:
+        return
+    source, local_path = stage_video_for_playback(video)
+    if format is None:
+        ref_name = local_path.name if local_path is not None else getattr(video, "name", "movie.mp4")
+        suffix = Path(str(ref_name)).suffix.lower().lstrip(".")
+        format = VIDEO_TYPES.get(suffix, "video/mp4")
+    kwargs: dict[str, object] = {"format": format}
+    if subtitles is not None:
+        kwargs["subtitles"] = subtitles
+    if start_time:
+        kwargs["start_time"] = start_time
+    st.video(source, **kwargs)
+
+
+def lazy_file_bytes(path: Path):
+    """Return a zero-arg callable for st.download_button so large MP4s are read only on click."""
+    def _read() -> bytes:
+        return path.read_bytes()
+
+    return _read
 
 
 def workspace() -> DemoWorkspace:
@@ -282,6 +431,9 @@ def _extract_frame_from_upload(name: str, size: int, _video: object) -> bytes | 
 
 
 def _preview_frame_bytes(video: object | None) -> bytes | None:
+    _, local_path = stage_video_for_playback(video)
+    if local_path is not None and local_path.is_file():
+        return _extract_frame_from_path(str(local_path), local_path.stat().st_mtime_ns)
     if isinstance(video, Path) and video.is_file():
         return _extract_frame_from_path(str(video), video.stat().st_mtime_ns)
     if video is not None and hasattr(video, "getvalue") and hasattr(video, "name"):
@@ -394,6 +546,9 @@ def _video_duration_from_upload(name: str, size: int, _video: object) -> float |
 
 
 def _get_video_duration_seconds(video: object | None) -> float | None:
+    _, local_path = stage_video_for_playback(video)
+    if local_path is not None and local_path.is_file():
+        return _video_duration_from_path(str(local_path), local_path.stat().st_mtime_ns)
     if isinstance(video, Path) and video.is_file():
         return _video_duration_from_path(str(video), video.stat().st_mtime_ns)
     if video is not None and hasattr(video, "getvalue") and hasattr(video, "name"):
@@ -594,6 +749,8 @@ def delete_movie_project(project_id: str) -> None:
     job = worker.store.get(project_id)
     if job is not None and job.status in ACTIVE:
         raise ValueError("Wait for this movie to finish processing before deleting it.")
+    if _dub_worker().get(project_id):
+        _dub_worker().delete(project_id)
     session = workspace()
     if hasattr(session, "delete"):
         session.delete(project_id)
@@ -607,6 +764,14 @@ def delete_movie_project(project_id: str) -> None:
         JobStore(worker.store.path.parent).delete(project_id)
     if st.session_state.get("active_translation_id") == project_id:
         st.session_state.pop("active_translation_id", None)
+    if _STATIC_MEDIA_DIR.is_dir():
+        for entry in _STATIC_MEDIA_DIR.iterdir():
+            if entry.name.startswith("f_") and entry.is_file():
+                try:
+                    if entry.stat().st_nlink <= 1:
+                        entry.unlink(missing_ok=True)
+                except OSError:
+                    pass
     if st.session_state.get("demo_editor_project") == project_id:
         st.session_state.pop("demo_editor_project", None)
     drafts = st.session_state.get("subtitle_editor_drafts")
@@ -619,15 +784,136 @@ def delete_movie_project(project_id: str) -> None:
 
 @st.cache_resource
 def _dub_worker() -> DubbingWorker:
-    return DubbingWorker()
+    return DubbingWorker(OUTPUT_DIR, TEMP_DIR)
 
 
-@st.fragment(run_every=1.2)
+@st.fragment(run_every=1.5)
 def _live_dub_progress(job_key: str) -> None:
     job = _dub_worker().get(job_key)
-    if job is None or job.status != "In progress":
+    if job is None or job.status not in DUB_ACTIVE:
         st.rerun()
-    st.progress(job.progress, text=job.detail or "Generating Khmer voiceover…")
+    dub_progress(job_key, job, None)
+
+
+def dub_progress(job_key: str, job: DubJob | None, settings: Settings | None) -> None:
+    if job is None:
+        return
+    st.progress(job.progress, text=f"{job.status} · {job.detail}")
+    if job.total:
+        st.caption(
+            f"TTS generation · {job.completed:,} / {job.total:,} ({job.progress:.0%}) · "
+            f"Completed {job.completed:,} · Processing {len(job.processing):,} · "
+            f"Failed {job.failed:,} · Cached {job.cached:,}"
+        )
+    if job.status == "In progress" and job.current is not None and job.detail == "Generating Khmer speech":
+        current = ", ".join(map(str, job.processing)) or str(job.current)
+        eta = f" · About {_format_mmss(job.eta_seconds)} remaining for speech" if job.eta_seconds else ""
+        st.caption(f"Current segment {current}{eta}")
+    if job.error:
+        st.error(job.error)
+    if job.timing_warnings:
+        with st.popover(f"Timing notes · {len(job.timing_warnings)} segments"):
+            for warning in job.timing_warnings:
+                st.caption(warning)
+
+    worker = _dub_worker()
+    try:
+        if job.status in DUB_ACTIVE:
+            pause, cancel = st.columns(2)
+            if pause.button("Pause", key=f"dub_pause_{job_key}", disabled=job.status != "In progress"):
+                worker.control(job_key)
+                st.rerun()
+            if cancel.button("Cancel", key=f"dub_cancel_{job_key}", disabled=job.status == "Cancelling"):
+                worker.control(job_key, cancel=True)
+                st.rerun()
+        elif settings and job.status in DUB_RESUMABLE:
+            resume, cancel = st.columns(2)
+            label = "Retry failed segments" if job.status == "Failed" and job.failed else "Resume"
+            if resume.button(label, key=f"dub_resume_{job_key}", disabled=worker.is_busy()):
+                worker.resume(job_key, settings)
+                st.rerun()
+            if cancel.button("Cancel saved job", key=f"dub_discard_{job_key}", disabled=worker.is_busy()):
+                worker.control(job_key, cancel=True)
+                st.rerun()
+    except (ValueError, RuntimeError) as exc:
+        st.error(str(exc))
+    except (OSError, DatabaseError):
+        st.error("Could not update the saved dubbing job.")
+
+
+def dub_mix_controls(
+    key: str, keep_background: bool, disabled: bool, original: float = 0.18, voice: float = 1.0,
+) -> tuple[float, float]:
+    background, khmer = st.columns(2)
+    original_volume = background.slider("Original audio volume", 0, 100, round(original * 100), format="%d%%",
+                                        key=f"{key}_background", disabled=disabled or not keep_background)
+    voice_volume = khmer.slider("Khmer voice volume", 0, 150, round(voice * 100), format="%d%%",
+                               key=f"{key}_khmer", disabled=disabled)
+    return original_volume / 100, voice_volume / 100
+
+
+_AUTO_DUB_VOICES = ("auto", "piseth-sreymom", "gemini-auto")
+_VOICE_ALIASES = {
+    "piseth": "km-KH-PisethNeural",
+    "sreymom": "km-KH-SreymomNeural",
+}
+
+
+def dub_voice_controls(key: str, voice: str, disabled: bool, overrides: str = "") -> str:
+    if voice in _AUTO_DUB_VOICES:
+        st.caption("Auto voices match speaker pitch in the movie (Piseth for male, Sreymom for female). Use Voice overrides to pin specific cues.")
+    with st.popover("Voice overrides"):
+        return st.text_area(
+            "Cue numbers and named voices", value=overrides, placeholder="1, 3-5 = Piseth\n2, 6 = Sreymom",
+            key=f"{key}_overrides", disabled=disabled,
+            help="Enter one assignment per line using cue numbers (e.g. 1, 3-5 = Piseth or 2, 6 = Sreymom). Gemini voice names and full Edge IDs also work.",
+        )
+
+
+def parse_dub_voices(text: str, cue_count: int) -> dict[int, str]:
+    overrides: dict[int, str] = {}
+    for line in filter(str.strip, text.splitlines()):
+        numbers, sep, voice = line.partition("=")
+        voice = voice.strip()
+        voice = _VOICE_ALIASES.get(voice.lower(), voice)
+        if not sep or voice not in KHMER_VOICES or voice in _AUTO_DUB_VOICES:
+            raise ValueError("Use a named voice for each line, such as 1, 3-5 = Piseth or 2, 6 = Sreymom.")
+        for group in numbers.split(","):
+            match = re.fullmatch(r"\s*([0-9]{1,8})(?:\s*-\s*([0-9]{1,8}))?\s*", group)
+            if match is None:
+                raise ValueError("Enter cue numbers or ranges, such as 1, 3-5.")
+            start = int(match[1])
+            end = int(match[2]) if match[2] else start
+            if not 1 <= start <= end <= cue_count:
+                raise ValueError("Voice override cue numbers must be in the current subtitle list.")
+            for number in range(start, end + 1):
+                if number in overrides:
+                    raise ValueError(f"Cue {number} has more than one voice override.")
+                overrides[number] = voice
+    return overrides
+
+
+def saved_dub_controls(job_key: str, cues: tuple[Subtitle, ...]) -> dict:
+    stored = _dub_worker().saved_options(job_key)
+    if stored is None:
+        return {}
+    old_cues = stored["subtitles"]
+    timings = Counter((cue.start_ms, cue.end_ms) for cue in cues)
+    current_numbers = {(cue.start_ms, cue.end_ms): number for number, cue in enumerate(cues, 1)}
+    assignments: dict[str, list[int]] = {}
+    for number, voice in stored["voice_overrides"].items():
+        index = int(number) - 1
+        if not 0 <= index < len(old_cues):
+            continue
+        cue = old_cues[index]
+        timing = (cue["start_ms"], cue["end_ms"])
+        if timings[timing] == 1:
+            assignments.setdefault(voice, []).append(current_numbers[timing])
+    return {
+        "voice": stored["voice"], "keep_background": stored["keep_background_audio"],
+        "background_volume": stored["background_volume"], "voice_volume": stored["voice_volume"],
+        "overrides": "\n".join(f"{', '.join(map(str, sorted(numbers)))} = {voice}" for voice, numbers in assignments.items()),
+    }
 
 
 def khmer_dub_exporter(
@@ -640,18 +926,19 @@ def khmer_dub_exporter(
     key_prefix: str,
 ) -> None:
     safe_id = "".join(ch for ch in project_id if ch.isalnum() or ch in ("-", "_")) or "movie"
-    job_key = f"{key_prefix}_{safe_id}"
+    job_key = safe_id
+    widget_key = f"{key_prefix}_{safe_id}"
     output_path = OUTPUT_DIR / "dubbed" / f"{safe_id}.km.mp4"
     download_name = f"{Path(name).stem.removesuffix('.km')}.km.mp4"
     worker = _dub_worker()
     job = worker.get(job_key)
-    running = job is not None and job.status == "In progress"
+    running = job is not None and job.status in DUB_ACTIVE
 
     exp = st.expander(
         "Export Khmer-dubbed video (Speak Khmer MP4)",
-        expanded=running,
+        expanded=running or (job is not None and job.status in DUB_RESUMABLE),
         icon=":material/record_voice_over:",
-        key=f"{job_key}_expander",
+        key=f"{widget_key}_expander",
         on_change="rerun",
     )
     if not exp.open:
@@ -659,6 +946,10 @@ def khmer_dub_exporter(
 
     with exp:
         st.caption("Generate Khmer voiceover from the translated subtitles and mix it into the video.")
+        if running:
+            _live_dub_progress(job_key)
+        else:
+            dub_progress(job_key, job, settings)
         if not cues:
             st.info("Translate or add Khmer subtitles before exporting a dubbed video.")
             return
@@ -666,10 +957,15 @@ def khmer_dub_exporter(
             st.info("Keep the uploaded movie selected (or attach a preview video in Subtitle Editor) to export a Khmer-dubbed MP4.")
             return
 
+        options_key = f"{widget_key}_choices"
+        if options_key not in st.session_state:
+            st.session_state[options_key] = saved_dub_controls(job_key, cues)
+        options = st.session_state[options_key]
         voice_col, mix_col = st.columns([1, 1], vertical_alignment="bottom")
         voice = voice_col.selectbox(
             "Khmer voice",
             list(KHMER_VOICES),
+            index=list(KHMER_VOICES).index(options.get("voice", "auto")),
             format_func=KHMER_VOICES.__getitem__,
             key=f"{key_prefix}_dub_voice_{safe_id}",
             disabled=running,
@@ -677,11 +973,19 @@ def khmer_dub_exporter(
         audio_mode = mix_col.segmented_control(
             "Original movie audio",
             ["Keep low background", "Replace completely"],
-            default="Keep low background",
+            default="Keep low background" if options.get("keep_background", True) else "Replace completely",
             key=f"{key_prefix}_dub_mode_{safe_id}",
             disabled=running,
         )
         keep_background = audio_mode != "Replace completely"
+        background_volume, voice_volume = dub_mix_controls(
+            widget_key, keep_background, running, options.get("background_volume", 0.18), options.get("voice_volume", 1.0),
+        )
+        overrides_text = dub_voice_controls(widget_key, voice, running, options.get("overrides", ""))
+        st.session_state[options_key] = {
+            "voice": voice, "keep_background": keep_background, "background_volume": background_volume,
+            "voice_volume": voice_volume, "overrides": overrides_text,
+        }
         needs_key = not is_edge_voice(voice) and not settings.gemini_api_key
         if needs_key:
             st.info("Set GEMINI_API_KEY on the server to use Gemini voices, or pick Sreymom / Piseth (Fast, Free).")
@@ -707,30 +1011,27 @@ def khmer_dub_exporter(
             disabled=running or worker.is_busy() or needs_key,
         ):
             try:
+                _, staged = stage_video_for_playback(video)
                 video_name = video.name if hasattr(video, "name") else name
                 worker.start(
                     job_key,
-                    video,
+                    staged or video,
                     video_name,
                     cues,
                     output_path,
                     settings,
                     voice=voice,
                     keep_background_audio=keep_background,
+                    background_volume=background_volume,
+                    voice_volume=voice_volume,
                     crop=active_crop,
+                    voice_overrides=parse_dub_voices(overrides_text, len(cues)),
                 )
                 st.rerun()
             except (TTSError, FFmpegError, ValueError) as exc:
                 st.error(str(exc))
-            except OSError:
+            except (OSError, DatabaseError):
                 st.error("Could not stage the video for dubbing. Check available disk space and folder permissions.")
-
-        if running:
-            _live_dub_progress(job_key)
-        elif job is not None and job.status == "Failed" and job.error:
-            st.error(job.error)
-        elif job is not None and job.status == "Completed":
-            st.success("Khmer-dubbed video is ready.")
 
         if not running and output_path.is_file():
             if use_crop and any(crop_box):
@@ -747,7 +1048,7 @@ def khmer_dub_exporter(
                             st.rerun()
                         except (FFmpegError, ValueError) as exc:
                             st.error(str(exc))
-            st.video(output_path)
+            render_video_player(output_path)
             trimmed_result = video_trimmer(
                 output_path,
                 settings,
@@ -757,14 +1058,13 @@ def khmer_dub_exporter(
             if trimmed_result is not None:
                 st.success("Result video duration updated.")
                 st.rerun()
-            with output_path.open("rb") as handle:
-                st.download_button(
-                    "Download Khmer-dubbed MP4",
-                    handle,
-                    download_name,
-                    mime="video/mp4",
-                    icon=":material/download:",
-                    key=f"{key_prefix}_dub_download_{safe_id}",
-                    on_click="ignore",
-                    width="stretch",
-                )
+            st.download_button(
+                "Download Khmer-dubbed MP4",
+                lazy_file_bytes(output_path),
+                download_name,
+                mime="video/mp4",
+                icon=":material/download:",
+                key=f"{key_prefix}_dub_download_{safe_id}",
+                on_click="ignore",
+                width="stretch",
+            )

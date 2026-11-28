@@ -4,6 +4,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, replace
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from typing import BinaryIO
@@ -81,9 +82,15 @@ def update_project(project: SubtitleProject, subtitles: tuple[Subtitle, ...]) ->
 
 def load_project(project_id: str, output_dir: Path = OUTPUT_DIR) -> SubtitleProject:
     path = _project_path(project_id, output_dir)
+    stat = path.stat()
+    return _read_project(path, stat.st_ino, stat.st_mtime_ns, stat.st_size)
+
+
+@lru_cache(maxsize=64)
+def _read_project(path: Path, inode: int, modified: int, size: int) -> SubtitleProject:
     data = json.loads(path.read_text(encoding="utf-8"))
     return SubtitleProject(
-        id=project_id,
+        id=path.stem,
         name=data["name"],
         created_at=datetime.fromisoformat(data["created_at"]),
         source_language=data.get("source_language"),

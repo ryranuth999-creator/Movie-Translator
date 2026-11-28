@@ -3,6 +3,8 @@ import re
 import shutil
 import subprocess
 import wave
+from collections.abc import Callable
+from math import isfinite
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryFile
 from typing import BinaryIO
@@ -251,31 +253,35 @@ def mux_dubbed_video(
     target: Path,
     *,
     original_volume: float = 0.18,
+    voice_volume: float = 1.0,
     crop: tuple[float, float, float, float] | None = None,
     binary: str | None = None,
     timeout: float | None = None,
+    publish: Callable[[Path, Path], None] | None = None,
 ) -> None:
     """Mux a timed Khmer voiceover WAV into an MP4, optionally cropping and keeping low background audio."""
+    if not all(isfinite(level) and 0 <= level <= 2 for level in (original_volume, voice_volume)):
+        raise ValueError("Audio levels must be between 0% and 200%.")
     executable = resolve_ffmpeg(binary)
     target.parent.mkdir(parents=True, exist_ok=True)
     vf = build_crop_filter(*crop) if crop is not None else None
     dub_chain = (
         "highpass=f=85,"
         "acompressor=threshold=-20dB:ratio=3:attack=10:release=120:makeup=2dB,"
-        "alimiter=limit=0.92:attack=5:release=50"
+        f"volume={voice_volume:.3f},"
+        "alimiter=limit=0.92:attack=5:release=50:level=false:latency=true"
     )
     if original_volume > 0:
         # True sidechain auto-ducking: background music/SFX stays balanced during pauses,
         # and automatically ducks smoothly whenever a Khmer character voice is speaking.
-        base_bg = min(0.45, max(0.12, original_volume * 1.8))
         audio_args = [
             "-filter_complex",
             (
                 f"[1:a:0]{dub_chain},asplit=2[dub_out][dub_sc];"
-                f"[0:a:0]volume={base_bg:.3f}[orig];"
+                f"[0:a:0]volume={original_volume:.3f},apad[orig];"
                 "[orig][dub_sc]sidechaincompress=threshold=0.02:ratio=8:attack=15:release=300:makeup=1[ducked];"
-                "[ducked][dub_out]amix=inputs=2:duration=first:dropout_transition=2:normalize=0,"
-                "alimiter=limit=0.95:attack=5:release=60[aout]"
+                "[dub_out][ducked]amix=inputs=2:duration=first:normalize=0,"
+                "alimiter=limit=0.95:attack=5:release=60:level=false:latency=true[aout]"
             ),
             "-map", "0:V:0",
             "-map", "[aout]",
@@ -286,7 +292,6 @@ def mux_dubbed_video(
             f"[1:a:0]{dub_chain}[aout]",
             "-map", "0:V:0",
             "-map", "[aout]",
-            "-shortest",
         ]
 
     base = [
@@ -319,7 +324,10 @@ def mux_dubbed_video(
                          "-pix_fmt", "yuv420p", *tail, str(scratch.resolve())],
                         action="export the dubbed video", timeout=timeout,
                     )
-            scratch.replace(target)
+            if publish:
+                publish(scratch, target)
+            else:
+                scratch.replace(target)
         finally:
             scratch.unlink(missing_ok=True)
     except OSError as exc:

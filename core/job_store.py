@@ -47,6 +47,8 @@ class JobStore:
         self.path = directory / "translations.sqlite3"
         self.path.touch(mode=0o600, exist_ok=True)
         with self._connect() as db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("PRAGMA synchronous=NORMAL")
             db.execute("""CREATE TABLE IF NOT EXISTS jobs (
                 id TEXT PRIMARY KEY, name TEXT NOT NULL, created_at TEXT NOT NULL,
                 status TEXT NOT NULL, stage TEXT NOT NULL, progress REAL NOT NULL,

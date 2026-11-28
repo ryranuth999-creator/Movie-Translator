@@ -2,6 +2,8 @@ import base64
 import io
 import subprocess
 import wave
+from threading import Event
+from time import monotonic, sleep
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -9,14 +11,17 @@ from unittest import SkipTest, TestCase
 from unittest.mock import patch
 
 import numpy as np
+import httpx
+from google import genai
 from google.genai.errors import ClientError, ServerError
 
 from config.settings import Settings
 from core.audio_extractor import get_video_duration
-from core.video_dubber import _normalize_cue_loudness, _trim_silence, dub_video, estimate_pitch_hz
+from core.dubbing_jobs import DubbingWorker
+from core.video_dubber import _normalize_cue_loudness, _render_voice_track, _trim_silence, dub_video, estimate_pitch_hz
 from models.subtitle_model import Subtitle
 from services.ffmpeg_service import FFmpegError, build_crop_filter, crop_video, resolve_ffmpeg, trim_video
-from services.tts_service import GeminiTTSService, TTSError
+from services.tts_service import GeminiTTSService, TTSError, TTSQuotaError
 
 
 def make_sine_wav(seconds: float = 0.6, sample_rate: int = 24_000, freq: float = 440.0) -> bytes:
@@ -77,6 +82,182 @@ class VideoDubbingTests(TestCase):
         with self.assertRaisesRegex(TTSError, "HTTP 401") as raised:
             service.synthesize("សួស្តី", "Kore")
         self.assertNotIn("test-key", str(raised.exception))
+
+    @patch("services.tts_service.sleep")
+    @patch("google.genai.Client")
+    def test_gemini_tts_honors_retry_after_retries_timeout_and_stops_at_daily_quota(self, client, delay):
+        create = client.return_value.interactions.create
+        result = SimpleNamespace(output_audio=SimpleNamespace(data=base64.b64encode(make_sine_wav()).decode()))
+        create.side_effect = [
+            ClientError(429, {}, httpx.Response(429, headers={"Retry-After": "8"})),
+            httpx.ReadTimeout("Network timeout"),
+            result,
+        ]
+        service = GeminiTTSService("test-key", "test-model")
+        self.assertTrue(service.synthesize("សួស្តី"))
+        self.assertEqual(create.call_count, 3)
+        self.assertEqual(delay.call_args_list[0].args[0], 8)
+        self.assertGreaterEqual(delay.call_args_list[1].args[0], 2)
+
+        create.reset_mock()
+        delay.reset_mock()
+        create.side_effect = ClientError(429, {"message": "Per day quota exceeded"})
+        with self.assertRaises(TTSQuotaError):
+            service.synthesize("អរគុណ")
+        create.assert_called_once()
+        delay.assert_not_called()
+
+    def test_interactions_sdk_does_not_retry_a_long_quota_cooldown(self):
+        requests = []
+        original_client = genai.Client
+
+        def rate_limit(request):
+            requests.append(request.url.path)
+            return httpx.Response(
+                429, headers={"Retry-After": "7200"},
+                json={"error": {"message": "Daily quota", "status": "RESOURCE_EXHAUSTED", "code": 429}},
+            )
+
+        def mock_client(**options):
+            options["http_options"]["httpx_client"] = httpx.Client(transport=httpx.MockTransport(rate_limit))
+            return original_client(**options)
+
+        with patch("google.genai.Client", side_effect=mock_client), patch(
+            "google.genai._gaos.utils.retries.time.sleep", side_effect=AssertionError("Unexpected SDK retry")
+        ):
+            service = GeminiTTSService("test-key", "gemini-3.8-flash-lite-tts")
+            try:
+                with self.assertRaises(TTSQuotaError):
+                    service.synthesize("សួស្តី")
+            finally:
+                service.close()
+        self.assertEqual(len(requests), 1)
+
+    def wait_for_dub(self, worker, status):
+        deadline = monotonic() + 10
+        while monotonic() < deadline:
+            job = worker.get("film")
+            if job and job.status == status:
+                return job
+            sleep(0.01)
+        self.fail(f"Dubbing did not reach {status}: {job}")
+
+    @patch("core.video_dubber.GeminiTTSService")
+    def test_dubbing_retry_persistent_cache_deduplication_and_corruption(self, api):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        worker = DubbingWorker(root / "output", root / "temp")
+        self.addCleanup(lambda: worker.close())
+        settings = Settings(gemini_api_key="test-key")
+        target = root / "export.mp4"
+        first, second = "សួស្តី", "អរគុណ"
+        cues = (Subtitle(100, 700, first), Subtitle(950, 1550, second), Subtitle(1850, 2450, first))
+        audio = make_sine_wav(0.45)
+        calls = []
+
+        def fail_one(text, voice, **kwargs):
+            calls.append(text)
+            if text == second:
+                raise TTSError("Temporary failure")
+            return audio
+
+        api.return_value.synthesize.side_effect = fail_one
+        worker.start("film", self.movie, self.movie.name, cues, target, settings, voice="Puck")
+        failed = self.wait_for_dub(worker, "Failed")
+        self.assertCountEqual(calls, [first, second])
+        self.assertEqual((failed.completed, failed.cached, failed.failed), (2, 1, 1))
+        self.assertFalse(target.exists())
+        self.assertNotIn("test-key", worker.store.options("film"))
+        worker.close()
+
+        worker = DubbingWorker(root / "output", root / "temp")
+        calls.clear()
+        api.return_value.synthesize.side_effect = lambda text, voice, **kwargs: (calls.append(text), audio)[1]
+        worker.resume("film", settings)
+        self.assertEqual(self.wait_for_dub(worker, "Completed").cached, 2)
+        self.assertEqual(calls, [second])
+        self.assertTrue(target.is_file())
+        self.assertAlmostEqual(get_video_duration(target, "mp4"), get_video_duration(self.movie, "mp4"), delta=0.04)
+
+        worker.close()
+        worker = DubbingWorker(root / "output", root / "temp")
+        with worker.store.connect() as db:
+            digest = db.execute("SELECT digest FROM dub_segments WHERE ordinal=1").fetchone()["digest"]
+        (worker.cache_dir / f"{digest}.audio").write_bytes(b"damaged")
+        edited = (cues[0], Subtitle(950, 1550, "សុខសប្បាយទេ"), cues[2])
+        calls.clear()
+        worker.start("film", self.movie, self.movie.name, edited, target, settings, voice="Puck")
+        self.assertEqual(self.wait_for_dub(worker, "Completed").completed, 3)
+        self.assertCountEqual(calls, [first, edited[1].text])
+
+    @patch("core.video_dubber.GeminiTTSService")
+    def test_pause_cancel_and_recover_interrupted_dubbing(self, api):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        worker = DubbingWorker(root / "output", root / "temp")
+        self.addCleanup(lambda: worker.close())
+        settings = Settings(gemini_api_key="test-key", tts_workers=1)
+        target = root / "export.mp4"
+        cues = (Subtitle(100, 700, "សួស្តី"), Subtitle(950, 1550, "អរគុណ"))
+        started, finish = Event(), Event()
+        audio = make_sine_wav(0.45)
+
+        def blocked(text, voice, **kwargs):
+            started.set()
+            if not finish.wait(5):
+                raise TTSError("Test fixture timed out")
+            return audio
+
+        api.return_value.synthesize.side_effect = blocked
+        worker.start("film", self.movie, self.movie.name, cues, target, settings, voice="Kore")
+        self.assertTrue(started.wait(5))
+        self.assertEqual(self.wait_for_dub(worker, "In progress").processing, (1,))
+        with self.assertRaises(ValueError):
+            worker.start("film", self.movie, self.movie.name, cues, target, settings, voice="Kore")
+        worker.control("film")
+        finish.set()
+        paused = self.wait_for_dub(worker, "Paused")
+        self.assertEqual(paused.completed, 1)
+        self.assertFalse(target.exists())
+        worker.close()
+
+        # Recreate the state that a killed server leaves behind during the second request.
+        worker.store.finish("film", "In progress", "Generating Khmer speech")
+        worker.store.mark("film", [1], "Processing")
+        worker = DubbingWorker(root / "output", root / "temp")
+        interrupted = self.wait_for_dub(worker, "Interrupted")
+        self.assertEqual((interrupted.completed, interrupted.processing), (1, ()))
+        started.clear()
+        finish.clear()
+        api.return_value.synthesize.reset_mock()
+        worker.resume("film", settings)
+        self.assertTrue(started.wait(5))
+        worker.control("film", cancel=True)
+        finish.set()
+        self.assertEqual(self.wait_for_dub(worker, "Cancelled").completed, 2)
+        self.assertFalse(target.exists())
+        self.assertEqual(api.return_value.synthesize.call_args.args[0], cues[1].text)
+        api.return_value.synthesize.assert_called_once()
+
+    def test_voice_track_keeps_genuine_overlap_and_reports_unfittable_dialogue(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        cues = [
+            (Subtitle(100, 900, "បង"), "Kore"),
+            (Subtitle(450, 1100, "ប្អូន"), "Puck"),
+            (Subtitle(1400, 1550, "សូមរង់ចាំ"), "Puck"),
+            (Subtitle(1800, 2100, "អរគុណ"), "Puck"),
+        ]
+        frequencies = (320, 700, 500, 900)
+        audio = [make_sine_wav(seconds, freq=freq) for seconds, freq in zip((.7, .45, 2, .25), frequencies)]
+        track = root / "voice.wav"
+        warnings = _render_voice_track(cues, audio.__getitem__, 2.3, track, None, Event())
+        self.assertTrue(any("Segment 3" in line and "could not fit" in line for line in warnings))
+        with wave.open(str(track), "rb") as wav:
+            self.assertEqual(wav.getnframes(), 55_200)
+            samples = np.frombuffer(wav.readframes(wav.getnframes()), dtype="<i2")
+        overlap = samples[14_400:16_800].astype(float)
+        spectrum = np.abs(np.fft.rfft(overlap))
+        self.assertGreater(spectrum[32], 1e6)
+        self.assertGreater(spectrum[70], 1e6)
+        self.assertFalse(np.any(samples[33_600:42_000]))
 
     def test_dub_video_exports_mp4_with_background_and_replace_modes(self):
         cues = (
@@ -233,6 +414,21 @@ class VideoDubbingTests(TestCase):
             # Same character speaking again keeps the exact same voice profile
             self.assertEqual(cast_voices["ប្រយោគទី 1"], cast_voices["ប្រយោគទី 5"])
             self.assertEqual(cast_voices["ប្រយោគទី 4"], cast_voices["ប្រយោគទី 6"])
+
+            # Verify piseth-sreymom mode uses pure natural Piseth (male) & Sreymom (female) with no pitch shifts
+            dual_cast_voices: dict[str, str] = {}
+            dub_video(
+                cast_mp4,
+                cast_mp4.name,
+                cast_cues,
+                Path(directory) / "cast_piseth_sreymom.mp4",
+                Settings(),
+                voice="piseth-sreymom",
+                synthesize=lambda text, voice: (dual_cast_voices.setdefault(text, voice), make_sine_wav(0.35))[1],
+            )
+            self.assertEqual(set(dual_cast_voices.values()), {"km-KH-PisethNeural", "km-KH-SreymomNeural"})
+            self.assertEqual(dual_cast_voices["ប្រយោគទី 1"], "km-KH-PisethNeural")
+            self.assertEqual(dual_cast_voices["ប្រយោគទី 3"], "km-KH-SreymomNeural")
 
             # Also verify BinaryIO upload stream and Replace completely mode
             out_replace = Path(directory) / "dubbed_replace.mp4"

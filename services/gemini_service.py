@@ -2,8 +2,14 @@ import json
 from random import uniform
 from time import sleep
 
+from services.gemini_rate import QuotaExhausted, daily_quota, request_pacer, retry_after
+
 
 class GeminiError(RuntimeError):
+    pass
+
+
+class GeminiResponseError(GeminiError):
     pass
 
 
@@ -15,6 +21,15 @@ _RESPONSE_SCHEMA = {
         "required": ["id", "text"],
     },
 }
+
+_KHMER_REPAIR_INSTRUCTION = (
+    "Repair the rejected translations for the requested cue IDs. "
+    "Translate from the original dialogue for each cue. The previous_translations field contains "
+    "rejected model output and is provided only to show what needs correction. Replace foreign-script "
+    "words or fragments with natural Khmer. Render names, initials and acronyms phonetically in Khmer "
+    "when they should be spoken. Keep at least one Khmer letter for each spoken line, including short "
+    "or incomplete utterances. Preserve the meaning, and keep the same cue IDs."
+)
 
 _TEMPORARY_SERVER_ERRORS = {500, 502, 503, 504}
 _MAX_ATTEMPTS = 3
@@ -38,37 +53,57 @@ _API_ERROR_MESSAGES = {
 
 
 class GeminiService:
-    def __init__(self, api_key: str, model: str, prompt: str) -> None:
+    def __init__(self, api_key: str, model: str, prompt: str, *, rpm: int | None = None) -> None:
         try:
             from google import genai
 
-            self.client = genai.Client(api_key=api_key, vertexai=False, http_options={"timeout": 90000})
+            self.client = genai.Client(
+                api_key=api_key, vertexai=False,
+                http_options={"timeout": 90_000, "retry_options": {"attempts": 1}},
+            )
         except ImportError as exc:
             raise GeminiError("Install the backend dependencies to use Gemini.") from exc
         except (ValueError, OSError) as exc:
             raise GeminiError("Gemini could not initialize. Check the server API key and configuration.") from exc
         self.model = model
         self.prompt = prompt
+        self._pacers = {
+            name: request_pacer(api_key, name, rpm) for name in [model, *_FALLBACK_MODELS.get(model, ())]
+        } if rpm is not None else {}
 
     def close(self) -> None:
         self.client.close()
 
-    def translate(self, cues: list[dict], language: str) -> object:
+    def translate(
+        self, cues: list[dict], language: str, *, context: list[dict] | None = None,
+        rejected: dict[int, str] | None = None, isolated: bool = False,
+    ) -> object:
         from google.genai import errors
         from httpx import RequestError
 
-        contents = json.dumps({"source_language": language, "cues": cues}, ensure_ascii=False)
-        models_to_try = [self.model, *_FALLBACK_MODELS.get(self.model, ())]
+        payload = {"source_language": language, "cues": cues}
+        if context:
+            payload["scene_context"] = context
+        instruction = self.prompt
+        if rejected:
+            payload["previous_translations"] = [{"id": cue_id, "text": text} for cue_id, text in rejected.items()]
+            instruction = f"{instruction}\n\n{_KHMER_REPAIR_INSTRUCTION}"
+        contents = json.dumps(payload, ensure_ascii=False)
+        fallbacks = _FALLBACK_MODELS.get(self.model, ())
+        models_to_try = [*fallbacks[:1], self.model, *fallbacks[1:]] if isolated else [self.model, *fallbacks]
 
         for model_index, model_name in enumerate(models_to_try):
             has_fallback = model_index < len(models_to_try) - 1
+            pacer = self._pacers.get(model_name)
             for attempt in range(_MAX_ATTEMPTS):
                 try:
+                    if pacer:
+                        pacer.wait()
                     response = self.client.models.generate_content(
                         model=model_name,
                         contents=contents,
                         config={
-                            "system_instruction": self.prompt,
+                            "system_instruction": instruction,
                             "temperature": 0.2,
                             "response_mime_type": "application/json",
                             "response_json_schema": _RESPONSE_SCHEMA,
@@ -77,15 +112,23 @@ class GeminiService:
                     return json.loads(response.text or "")
                 except errors.APIError as exc:
                     code = exc.code
+                    if isolated and code == 404 and has_fallback:
+                        break
                     if code == 429:
-                        if has_fallback:
-                            break
-                        if "per day" not in str(exc).lower() and attempt < _MAX_ATTEMPTS - 1:
-                            sleep(3.0 * (attempt + 1) + uniform(0, 0.5))
+                        delay = max(4 * 2**attempt + uniform(0, 0.5), retry_after(exc))
+                        daily = daily_quota(exc)
+                        if pacer and (not daily or delay > 60):
+                            pacer.defer(delay)
+                        if not daily and delay <= 60 and attempt < _MAX_ATTEMPTS - 1:
+                            if not pacer:
+                                sleep(delay)
                             continue
+                        if has_fallback and (daily or delay <= 60):
+                            break
                     if code in _TEMPORARY_SERVER_ERRORS:
-                        if attempt < _MAX_ATTEMPTS - 1:
-                            sleep(2**attempt + uniform(0, 0.5))
+                        delay = max(2**attempt + uniform(0, 0.5), retry_after(exc))
+                        if attempt < _MAX_ATTEMPTS - 1 and delay <= 60:
+                            sleep(delay)
                             continue
                         if has_fallback:
                             break
@@ -93,7 +136,12 @@ class GeminiService:
                     if isinstance(code, int):
                         message = f"{message} (HTTP {code})"
                     raise GeminiError(message) from exc
-                except RequestError as exc:
+                except QuotaExhausted as exc:
+                    raise GeminiError(_API_ERROR_MESSAGES[429]) from exc
+                except (RequestError, TimeoutError) as exc:
+                    if attempt < _MAX_ATTEMPTS - 1:
+                        sleep(2**attempt + uniform(0, 0.5))
+                        continue
                     raise GeminiError("Could not connect to Gemini. Check your internet connection.") from exc
                 except (ValueError, TypeError) as exc:
-                    raise GeminiError("Gemini did not return usable subtitles. Try translating again.") from exc
+                    raise GeminiResponseError("Gemini did not return usable subtitles. Try translating again.") from exc

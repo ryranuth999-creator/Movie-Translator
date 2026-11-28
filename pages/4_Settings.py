@@ -41,4 +41,6 @@ with context:
         st.text(f"Whisper device · {settings.whisper_device.upper()}")
         st.text(f"Gemini model · {settings.gemini_model}")
         st.text(f"Gemini TTS model · {settings.gemini_tts_model}")
+        st.text(f"Gemini TTS · {settings.tts_workers} workers · {settings.gemini_tts_rpm} requests/min")
+        st.text(f"Gemini translation · {settings.translation_workers} workers · {settings.gemini_translation_rpm} requests/min")
         st.caption("Set the API key, model, and device in the server environment or the local .env file.")

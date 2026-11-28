@@ -1,22 +1,26 @@
+from bisect import bisect_left
 from collections.abc import Callable, Sequence
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass, replace
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from hashlib import sha256
 import io
 from math import ceil
 from pathlib import Path
-from threading import Lock
+from threading import Event
+from time import monotonic
 from typing import BinaryIO
 import wave
 
 import av
 import numpy as np
 
-from config.settings import TEMP_DIR, Settings
+from config.settings import KHMER_VOICES, OUTPUT_DIR, TEMP_DIR, Settings
+from core.audio_cache import AudioCache
+from core.dub_store import DubStore
 from core.audio_extractor import get_video_duration
 from models.subtitle_model import Subtitle
 from services.ffmpeg_service import FFmpegError, mux_dubbed_video, normalize_audio_wav
-from services.tts_service import EdgeTTSService, GeminiTTSService, TTSError, is_edge_voice
+from services.gemini_rate import request_pacer
+from services.tts_service import EdgeTTSService, GeminiTTSService, TTSError, TTSProviderError, TTS_STYLE, is_edge_voice
 from utils.file_manager import stage_upload, temporary_folder
 from utils.validators import validate_video
 
@@ -26,6 +30,7 @@ _ANALYSIS_SAMPLE_RATE = 16_000
 _FEMALE_PITCH_HZ = 168.0
 _FEMALE_VOICE = "km-KH-SreymomNeural"
 _MALE_VOICE = "km-KH-PisethNeural"
+_AUTO_VOICE_MODES = ("auto", "piseth-sreymom", "gemini-auto")
 _FEMALE_CHARACTER_PROFILES = (
     "km-KH-SreymomNeural",
     "km-KH-SreymomNeural|+12Hz|+3%",
@@ -37,9 +42,11 @@ _MALE_CHARACTER_PROFILES = (
     "km-KH-PisethNeural|+10Hz|+3%",
 )
 _MIN_CLUSTER_PITCH_GAP_HZ = 22.0
-_MAX_TEMPO = 1.30
-_DEFAULT_TTS_WORKERS = 4
-_EDGE_TTS_CONCURRENCY = 4
+_MAX_TEMPO = 1.25
+_GEMINI_AUTO_VOICES = dict(zip(
+    (*_FEMALE_CHARACTER_PROFILES, *_MALE_CHARACTER_PROFILES),
+    ("Kore", "Aoede", "Leda", "Charon", "Puck", "Orus"),
+))
 _TARGET_CUE_RMS = 0.22
 _MAX_CUE_PEAK = 0.88
 _MERGE_GAP_MS = 50
@@ -190,16 +197,19 @@ def _cluster_gender_speakers(
 
 
 def _assign_character_voices(
-    subtitles: Sequence[Subtitle], video_path: Path, requested_voice: str
+    subtitles: Sequence[Subtitle], video_path: Path, requested_voice: str,
+    overrides: dict[int, str] | None = None,
 ) -> list[tuple[Subtitle, str]]:
-    """Track every speaking character across the movie and assign each a unique, consistent Khmer voice."""
-    ordered = sorted(subtitles, key=lambda cue: cue.start_ms)
-    if requested_voice != "auto":
-        return [(cue, requested_voice) for cue in ordered]
-
+    """Match recurring pitch profiles and prioritize explicit cue voice assignments."""
+    overrides = overrides or {}
+    if any(number < 1 or number > len(subtitles) or voice not in KHMER_VOICES
+           or voice in _AUTO_VOICE_MODES for number, voice in overrides.items()):
+        raise ValueError('Voice overrides require an existing cue number and a named voice.')
+    indexed = sorted(enumerate(subtitles, 1), key=lambda item: item[1].start_ms)
+    if requested_voice not in _AUTO_VOICE_MODES or len(overrides) == len(subtitles):
+        return [(cue, overrides.get(number, requested_voice)) for number, cue in indexed]
+    ordered = [cue for _, cue in indexed]
     audio = _decode_video_audio(video_path)
-    if not len(audio):
-        return [(cue, _FEMALE_VOICE) for cue in ordered]
 
     female_entries: list[tuple[int, float, float]] = []
     male_entries: list[tuple[int, float, float]] = []
@@ -219,8 +229,10 @@ def _assign_character_voices(
             male_entries.append((idx, pitch, centroid))
 
     voice_map: dict[int, str] = {}
-    voice_map.update(_cluster_gender_speakers(female_entries, _FEMALE_CHARACTER_PROFILES))
-    voice_map.update(_cluster_gender_speakers(male_entries, _MALE_CHARACTER_PROFILES))
+    female_profiles = (_FEMALE_VOICE,) if requested_voice == "piseth-sreymom" else _FEMALE_CHARACTER_PROFILES
+    male_profiles = (_MALE_VOICE,) if requested_voice == "piseth-sreymom" else _MALE_CHARACTER_PROFILES
+    voice_map.update(_cluster_gender_speakers(female_entries, female_profiles))
+    voice_map.update(_cluster_gender_speakers(male_entries, male_profiles))
 
     assigned: list[tuple[Subtitle, str, float | None]] = []
     last_voice = _FEMALE_VOICE
@@ -239,7 +251,9 @@ def _assign_character_voices(
                 if (cue.start_ms - prev_cue.end_ms) <= 1500 and (next_cue.start_ms - cue.end_ms) <= 1500:
                     chosen = prev_voice
         smoothed.append((cue, chosen))
-    return smoothed
+    default_voices = _GEMINI_AUTO_VOICES if requested_voice == 'gemini-auto' else {}
+    return [(cue, overrides.get(number, default_voices.get(voice, voice)))
+            for (number, _), (cue, voice) in zip(indexed, smoothed)]
 
 
 def _group_cues_for_dubbing(voiced_cues: Sequence[tuple[Subtitle, str]]) -> list[tuple[Subtitle, str]]:
@@ -256,7 +270,7 @@ def _group_cues_for_dubbing(voiced_cues: Sequence[tuple[Subtitle, str]]) -> list
             combined_text = f"{prev.text} {text}"
             if (
                 prev_voice == cue_voice
-                and gap_ms <= _MERGE_GAP_MS
+                and 0 <= gap_ms <= _MERGE_GAP_MS
                 and combined_ms <= _MAX_GROUP_MS
                 and len(combined_text) <= _MAX_GROUP_CHARS
             ):
@@ -266,140 +280,13 @@ def _group_cues_for_dubbing(voiced_cues: Sequence[tuple[Subtitle, str]]) -> list
     return groups
 
 
-@dataclass(frozen=True)
-class DubJob:
-    status: str
-    progress: float = 0.0
-    detail: str = ""
-    error: str = ""
-    output_path: Path | None = None
+class DubbingStopped(RuntimeError):
+    pass
 
 
-class DubbingWorker:
-    """Runs Khmer video dubbing in a background thread so the UI stays responsive."""
-
-    def __init__(self) -> None:
-        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="khmer-dubber")
-        self._lock = Lock()
-        self._jobs: dict[str, DubJob] = {}
-        self._active_key: str | None = None
-
-    def get(self, key: str) -> DubJob | None:
-        with self._lock:
-            return self._jobs.get(key)
-
-    def is_busy(self) -> bool:
-        with self._lock:
-            return self._active_key is not None
-
-    def start(
-        self,
-        key: str,
-        source: Path | BinaryIO,
-        name: str,
-        subtitles: Sequence[Subtitle],
-        output_path: Path,
-        settings: Settings,
-        *,
-        voice: str = "auto",
-        keep_background_audio: bool = True,
-        crop: tuple[float, float, float, float] | None = None,
-    ) -> None:
-        with self._lock:
-            if self._active_key is not None:
-                raise ValueError("Another Khmer-dubbed video is already generating. Wait for it to finish.")
-            self._active_key = key
-            self._jobs[key] = DubJob(status="In progress", progress=0.02, detail="Preparing video for Khmer dubbing…")
-
-        staged_dir: Path | None = None
-        try:
-            if isinstance(source, Path):
-                video_input = source.resolve()
-            else:
-                suffix = validate_video(name, None, None)
-                staged_dir = TEMP_DIR / "dub-stage" / key
-                staged_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-                staged_file = staged_dir / f"source.{suffix}"
-                if staged_file.exists():
-                    staged_file.unlink()
-                stage_upload(source, staged_file, None, None)
-                video_input = staged_file
-        except Exception as exc:
-            self._finish(key, DubJob(status="Failed", error=str(exc)))
-            self._cleanup_dir(staged_dir)
-            raise
-
-        self._executor.submit(
-            self._run,
-            key,
-            video_input,
-            name,
-            tuple(subtitles),
-            output_path,
-            settings,
-            voice,
-            keep_background_audio,
-            crop,
-            staged_dir,
-        )
-
-    def _run(
-        self,
-        key: str,
-        video_input: Path,
-        name: str,
-        subtitles: tuple[Subtitle, ...],
-        output_path: Path,
-        settings: Settings,
-        voice: str,
-        keep_background_audio: bool,
-        crop: tuple[float, float, float, float] | None,
-        staged_dir: Path | None,
-    ) -> None:
-        def report(fraction: float, detail: str) -> None:
-            with self._lock:
-                current = self._jobs.get(key)
-                if current is not None:
-                    self._jobs[key] = replace(current, progress=min(1.0, max(0.0, fraction)), detail=detail)
-
-        try:
-            result = dub_video(
-                video_input,
-                name,
-                subtitles,
-                output_path,
-                settings,
-                voice=voice,
-                keep_background_audio=keep_background_audio,
-                crop=crop,
-                report=report,
-            )
-            self._finish(key, DubJob(status="Completed", progress=1.0, detail="Khmer-dubbed video is ready.", output_path=result))
-        except (TTSError, FFmpegError, ValueError) as exc:
-            self._finish(key, DubJob(status="Failed", error=str(exc)))
-        except OSError:
-            self._finish(
-                key,
-                DubJob(status="Failed", error="Could not write the dubbed video. Check disk space and folder permissions."),
-            )
-        except Exception:
-            self._finish(key, DubJob(status="Failed", error="Could not finish generating the Khmer-dubbed video."))
-        finally:
-            self._cleanup_dir(staged_dir)
-
-    def _finish(self, key: str, job: DubJob) -> None:
-        with self._lock:
-            self._jobs[key] = job
-            if self._active_key == key:
-                self._active_key = None
-
-    @staticmethod
-    def _cleanup_dir(directory: Path | None) -> None:
-        if directory is None:
-            return
-        import shutil
-
-        shutil.rmtree(directory, ignore_errors=True)
+def _check_stop(stop: Event) -> None:
+    if stop.is_set():
+        raise DubbingStopped
 
 
 def dub_video(
@@ -409,235 +296,311 @@ def dub_video(
     output_path: Path,
     settings: Settings,
     *,
-    voice: str = "auto",
+    voice: str = 'auto',
     keep_background_audio: bool = True,
     background_volume: float = 0.18,
+    voice_volume: float = 1.0,
     crop: tuple[float, float, float, float] | None = None,
-    max_workers: int = _DEFAULT_TTS_WORKERS,
+    voice_overrides: dict[int, str] | None = None,
+    max_workers: int | None = None,
     cache_dir: Path | None = None,
     synthesize: Callable[[str, str], bytes] | None = None,
     report: Callable[[float, str], None] | None = None,
+    legacy_cache: Path | None = None,
+    state: tuple[DubStore, str] | None = None,
+    stop: Event | None = None,
+    publish: Callable[[Path, Path], None] | None = None,
+    work_root: Path = TEMP_DIR,
 ) -> Path:
-    """Synthesize Khmer speech for timed subtitles concurrently and export a Khmer-dubbed MP4."""
+    """Cache and assemble timed speech without retaining every audio segment in memory."""
     if not subtitles:
-        raise ValueError("There are no Khmer subtitles to dub.")
-    use_edge = is_edge_voice(voice)
-    if synthesize is None and not use_edge and not settings.gemini_api_key:
-        raise ValueError("Set GEMINI_API_KEY in the server environment or .env to use Gemini TTS voices.")
+        raise ValueError('There are no Khmer subtitles to dub.')
+    stop = stop or Event()
+    store, job_key = state or (None, '')
 
-    tts_service: EdgeTTSService | GeminiTTSService | None = None
-    cache_namespace = "edge-tts" if use_edge else settings.gemini_tts_model
-    if synthesize is None:
-        tts_service = EdgeTTSService() if use_edge else GeminiTTSService(settings.gemini_api_key, settings.gemini_tts_model)
-        synthesize = tts_service.synthesize
-        if cache_dir is None:
-            cache_dir = TEMP_DIR / "tts-cache"
+    def stage(detail: str, fraction: float, eta: float | None = None) -> None:
+        if store:
+            store.stage(job_key, detail, eta)
+        if report:
+            report(fraction, detail)
 
-    if cache_dir is not None:
-        cache_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-
-    try:
-        with temporary_folder(TEMP_DIR, "dub-") as work_dir:
-            if report:
-                report(0.02, "Preparing video and tracking character voices…")
-            if isinstance(source, Path):
-                video_path = source.resolve()
-                if not video_path.is_file():
-                    raise ValueError("Choose an existing movie file.")
-                suffix = validate_video(name or video_path.name, video_path.stat().st_size, None)
-            else:
-                suffix = validate_video(name, None, None)
-                video_path = work_dir / f"source.{suffix}"
-                stage_upload(source, video_path, None, None)
-
-            duration_seconds = get_video_duration(video_path, suffix, settings.ffmpeg_binary)
-            voiced_groups = _group_cues_for_dubbing(_assign_character_voices(subtitles, video_path, voice))
-            if not voiced_groups:
-                raise ValueError("There are no Khmer subtitles to dub.")
-            ordered = [cue for cue, _ in voiced_groups]
-            cue_voices = [cue_voice for _, cue_voice in voiced_groups]
-
-            last_end_seconds = max((cue.end_ms / 1000.0 for cue in ordered), default=0.0)
-            total_samples = max(1, ceil(max(duration_seconds, last_end_seconds) * _DUB_SAMPLE_RATE))
-            timeline = np.zeros(total_samples, dtype=np.float32)
-
-            total_cues = len(ordered)
-            cue_wavs: dict[int, bytes] = {}
-            completed_count = 0
-
-            def cache_path_for(text: str, item_voice: str) -> Path | None:
-                if cache_dir is None:
-                    return None
-                digest = sha256(f"{cache_namespace}\0{item_voice}\0{text.strip()}".encode("utf-8")).hexdigest()
-                return cache_dir / f"{digest}.audio"
-
-            def save_to_cache(index: int, text: str, item_voice: str, audio: bytes) -> None:
-                if not audio:
-                    return
-                cached = cache_path_for(text, item_voice)
-                if cached is None:
-                    return
-                temp_cache = cached.with_suffix(f".{index}.tmp")
-                try:
-                    temp_cache.write_bytes(audio)
-                    temp_cache.replace(cached)
-                finally:
-                    temp_cache.unlink(missing_ok=True)
-
-            pending: list[tuple[int, str, str]] = []
-            for index, (cue, item_voice) in enumerate(voiced_groups):
-                cached = cache_path_for(cue.text, item_voice)
-                if cached is not None and cached.is_file():
-                    cue_wavs[index] = cached.read_bytes()
-                    completed_count += 1
-                else:
-                    pending.append((index, cue.text, item_voice))
-
-            if report:
-                report(
-                    0.05 + 0.78 * (completed_count / total_cues),
-                    f"Synthesizing Khmer voice ({completed_count:,} of {total_cues:,} segments)…",
-                )
-
-            if pending:
-                if isinstance(tts_service, EdgeTTSService):
-                    def on_edge_item(index: int, audio: bytes) -> None:
-                        nonlocal completed_count
-                        cue_wavs[index] = audio
-                        save_to_cache(index, ordered[index].text, cue_voices[index], audio)
-                        completed_count += 1
-                        if report:
-                            report(
-                                0.05 + 0.78 * (completed_count / total_cues),
-                                f"Synthesizing Khmer voice ({completed_count:,} of {total_cues:,} segments)…",
-                            )
-
-                    try:
-                        tts_service.synthesize_many(
-                            pending,
-                            concurrency=min(_EDGE_TTS_CONCURRENCY, len(pending)),
-                            on_item=on_edge_item,
-                        )
-                    except ExceptionGroup as group:
-                        raise group.exceptions[0] from group
-                else:
-                    worker_count = max(1, min(max_workers, len(pending)))
-
-                    def fetch_one(index: int, text: str, item_voice: str) -> tuple[int, bytes]:
-                        audio = synthesize(text, item_voice)
-                        save_to_cache(index, text, item_voice, audio)
-                        return index, audio
-
-                    if worker_count == 1:
-                        for index, text, item_voice in pending:
-                            _, audio = fetch_one(index, text, item_voice)
-                            cue_wavs[index] = audio
-                            completed_count += 1
-                            if report:
-                                report(
-                                    0.05 + 0.78 * (completed_count / total_cues),
-                                    f"Synthesizing Khmer voice ({completed_count:,} of {total_cues:,} segments)…",
-                                )
-                    else:
-                        with ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="khmer-tts") as pool:
-                            futures = [pool.submit(fetch_one, index, text, item_voice) for index, text, item_voice in pending]
-                            for future in as_completed(futures):
-                                index, audio = future.result()
-                                cue_wavs[index] = audio
-                                completed_count += 1
-                                if report:
-                                    report(
-                                        0.05 + 0.78 * (completed_count / total_cues),
-                                        f"Synthesizing Khmer voice ({completed_count:,} of {total_cues:,} segments)…",
-                                    )
-
-            if report:
-                report(0.85, "Aligning Khmer voiceover timing…")
-
-            synthesized_any = False
-            cursor_end_sample = 0
-            guard_samples = round((_CUE_GUARD_GAP_MS / 1000.0) * _DUB_SAMPLE_RATE)
-            max_nudge_samples = round((_MAX_NUDGE_MS / 1000.0) * _DUB_SAMPLE_RATE)
-            for index, cue in enumerate(ordered):
-                audio_bytes = cue_wavs.get(index, b"")
-                if not audio_bytes:
-                    continue
-                synthesized_any = True
-                next_start_ms = ordered[index + 1].start_ms if index + 1 < total_cues else int(duration_seconds * 1000)
-                cue_duration_ms = max(250, cue.end_ms - cue.start_ms)
-                max_until_next_ms = max(250, next_start_ms - cue.start_ms - _CUE_GUARD_GAP_MS)
-                target_ms = min(max_until_next_ms, cue_duration_ms + _SPILLOVER_MS)
-                samples = _load_cue_samples(
-                    audio_bytes,
-                    work_dir / f"cue_{index}",
-                    available_ms=max(250, target_ms),
-                    ffmpeg_binary=settings.ffmpeg_binary,
-                )
-                if not len(samples):
-                    continue
-
-                samples = _apply_edge_fades(_normalize_cue_loudness(samples), _DUB_SAMPLE_RATE)
-
-                desired_start = max(0, round((cue.start_ms / 1000.0) * _DUB_SAMPLE_RATE))
-                if cursor_end_sample > desired_start:
-                    overlap = cursor_end_sample - desired_start
-                    if overlap <= max_nudge_samples:
-                        start_sample = cursor_end_sample + guard_samples
-                    else:
-                        # Gently fade down the tail of the previous cue so voices never clash or double in volume.
-                        fade_len = min(int(_DUB_SAMPLE_RATE * 0.04), cursor_end_sample - desired_start)
-                        if fade_len > 1 and desired_start + fade_len <= len(timeline):
-                            timeline[desired_start : desired_start + fade_len] *= np.linspace(
-                                1.0, 0.0, fade_len, dtype=np.float32
-                            )
-                        if desired_start + fade_len < cursor_end_sample:
-                            timeline[desired_start + fade_len : cursor_end_sample] = 0.0
-                        start_sample = desired_start
-                else:
-                    start_sample = desired_start
-
-                end_sample = start_sample + len(samples)
-                if end_sample > len(timeline):
-                    timeline = np.pad(timeline, (0, end_sample - len(timeline)))
-                timeline[start_sample:end_sample] += samples
-                cursor_end_sample = max(cursor_end_sample, end_sample)
-
-            if not synthesized_any:
-                raise TTSError("No Khmer speech could be synthesized. Check that the subtitles contain Khmer text.")
-
-            if report:
-                report(0.90, "Mixing Khmer voiceover track with video…")
-            # Soft-limit only peaks above 0.95 instead of globally attenuating the whole movie track.
-            timeline = np.where(np.abs(timeline) > 0.95, np.tanh(timeline), timeline)
-            pcm = np.clip(timeline * 32767.0, -32768, 32767).astype("<i2")
-
-            dub_wav = work_dir / "khmer_dub.wav"
-            with wave.open(str(dub_wav), "wb") as wav:
-                wav.setnchannels(1)
-                wav.setsampwidth(2)
-                wav.setframerate(_DUB_SAMPLE_RATE)
-                wav.writeframes(pcm.tobytes())
-
-            mux_dubbed_video(
-                video_path,
-                dub_wav,
-                output_path,
-                original_volume=background_volume if keep_background_audio else 0.0,
-                crop=crop,
-                binary=settings.ffmpeg_binary,
+    if synthesize is None and cache_dir is None:
+        cache_dir = OUTPUT_DIR / '.cache' / 'tts'
+        legacy_cache = legacy_cache or TEMP_DIR / 'tts-cache'
+    cache = AudioCache(cache_dir) if cache_dir is not None else None
+    with temporary_folder(work_root, 'dub-') as work_dir:
+        stage('Preparing source and assigning voices', 0.0)
+        if isinstance(source, Path):
+            video_path = source.resolve()
+            if not video_path.is_file():
+                raise ValueError('Choose an existing movie file.')
+            suffix = validate_video(name or video_path.name, video_path.stat().st_size, None)
+        else:
+            suffix = validate_video(name, None, None)
+            video_path = work_dir / f'source.{suffix}'
+            stage_upload(source, video_path, None, None)
+        duration = get_video_duration(video_path, suffix, settings.ffmpeg_binary)
+        voiced = _group_cues_for_dubbing(_assign_character_voices(subtitles, video_path, voice, voice_overrides))
+        _check_stop(stop)
+        edge = EdgeTTSService()
+        gemini = None
+        if synthesize is None and any(not is_edge_voice(item_voice) for _, item_voice in voiced):
+            if not settings.gemini_api_key:
+                raise ValueError('Set GEMINI_API_KEY to use Gemini TTS voices.')
+            gemini = GeminiTTSService(
+                settings.gemini_api_key, settings.gemini_tts_model,
+                pacer=request_pacer(settings.gemini_api_key, settings.gemini_tts_model, settings.gemini_tts_rpm),
             )
-            if report:
-                report(1.0, "Khmer-dubbed video is ready.")
-            return output_path
-    finally:
-        if tts_service is not None:
-            tts_service.close()
+
+        def generate(text: str, item_voice: str) -> bytes:
+            _check_stop(stop)
+            if synthesize is not None:
+                return synthesize(text, item_voice)
+            if is_edge_voice(item_voice):
+                return edge.synthesize(text, item_voice)
+            assert gemini is not None
+            return gemini.synthesize(text, item_voice, stop=stop)
+
+        try:
+            keys, audio = _generate_segments(
+                voiced, settings, max_workers if max_workers is not None else settings.tts_workers,
+                cache, legacy_cache, generate, stage, store, job_key, stop,
+            )
+        finally:
+            if gemini is not None:
+                gemini.close()
+
+        stage('Aligning Khmer speech', 1.0)
+        dub_wav = work_dir / 'khmer_dub.wav'
+        warnings = _render_voice_track(
+            voiced, lambda index: cache.read(keys[index]) if cache else audio[keys[index]],
+            duration, dub_wav, settings.ffmpeg_binary, stop,
+        )
+        if store:
+            store.warn(job_key, warnings)
+        if report and warnings:
+            report(1.0, '\n'.join(warnings))
+        _check_stop(stop)
+        stage('Exporting MP4', 1.0)
+        mux_dubbed_video(
+            video_path, dub_wav, output_path, original_volume=background_volume if keep_background_audio else 0.0,
+            voice_volume=voice_volume, crop=crop, binary=settings.ffmpeg_binary, publish=publish,
+        )
+        if report:
+            report(1.0, 'Khmer-dubbed MP4 is ready')
+        return output_path
+
+
+def _generate_segments(
+    voiced: Sequence[tuple[Subtitle, str]],
+    settings: Settings,
+    worker_count: int,
+    cache: AudioCache | None,
+    legacy_cache: Path | None,
+    generate: Callable[[str, str], bytes],
+    stage: Callable[..., None],
+    store: DubStore | None,
+    key: str,
+    stop: Event,
+) -> tuple[list[str], dict[str, bytes]]:
+    groups: dict[str, list[int]] = {}
+    keys = []
+    for index, (cue, voice) in enumerate(voiced):
+        provider = 'edge-tts:v2' if is_edge_voice(voice) else f'gemini:{settings.gemini_tts_model}:{TTS_STYLE}:wav24k:v1'
+        digest = sha256(f'{provider}\0{voice}\0{cue.text}'.encode()).hexdigest()
+        keys.append(digest)
+        groups.setdefault(digest, []).append(index)
+    if store:
+        store.prepare(key, keys)
+
+    def mark(indexes: list[int], status: str, error: str = '') -> None:
+        if store:
+            store.mark(key, indexes, status, error)
+
+    def fetch(digest: str, cue: Subtitle, voice: str) -> tuple[bytes, bool]:
+        def validated_generate() -> bytes:
+            audio = generate(cue.text, voice)
+            if audio:
+                _validate_audio(audio)
+            return audio
+
+        def legacy() -> bytes | None:
+            # Old Edge entries could have been voiced by the fallback voice.
+            if legacy_cache is None or is_edge_voice(voice):
+                return None
+            old_digest = sha256(f'{settings.gemini_tts_model}\0{voice}\0{cue.text}'.encode()).hexdigest()
+            try:
+                audio = (legacy_cache / f'{old_digest}.audio').read_bytes()
+                _validate_audio(audio)
+                return audio
+            except (FileNotFoundError, TTSError):
+                return None
+
+        if cache:
+            return cache.load_or_create(digest, validated_generate, legacy)
+        return validated_generate(), False
+
+    memory_audio = {}
+    pending = []
+    completed = 0
+    for digest, indexes in groups.items():
+        _check_stop(stop)
+        cached = cache.read(digest) if cache else None
+        if cached is None:
+            pending.append((digest, indexes))
+            mark(indexes, 'Pending')
+        else:
+            completed += len(indexes)
+            mark(indexes, 'Cached' if cached else 'Skipped')
+    total = len(keys)
+    stage('Generating Khmer speech', completed / total)
+    errors = []
+    provider_blocked = False
+    successes = 0
+    started = monotonic()
+    worker_count = max(1, min(worker_count, len(pending), 8))
+    next_group = iter(pending)
+    running = {}
+
+    with ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix='khmer-tts') as pool:
+        def refill() -> None:
+            while len(running) < worker_count and not (stop.is_set() or provider_blocked):
+                item = next(next_group, None)
+                if item is None:
+                    return
+                digest, indexes = item
+                cue, voice = voiced[indexes[0]]
+                mark(indexes, 'Processing')
+                running[pool.submit(fetch, digest, cue, voice)] = item
+
+        refill()
+        while running:
+            finished, _ = wait(running, return_when=FIRST_COMPLETED)
+            for future in finished:
+                digest, indexes = running.pop(future)
+                try:
+                    data, cached = future.result()
+                except (DubbingStopped, InterruptedError):
+                    mark(indexes, 'Pending')
+                except TTSError as exc:
+                    mark(indexes, 'Failed', str(exc))
+                    errors.append((indexes[0] + 1, str(exc)))
+                    provider_blocked = provider_blocked or isinstance(exc, TTSProviderError)
+                else:
+                    if cache is None:
+                        memory_audio[digest] = data
+                    if not data:
+                        mark(indexes, 'Skipped')
+                    elif cached:
+                        mark(indexes, 'Cached')
+                    else:
+                        mark(indexes[:1], 'Completed')
+                        if len(indexes) > 1:
+                            mark(indexes[1:], 'Cached')
+                    completed += len(indexes)
+                    successes += 1
+                remaining = len(pending) - successes - len(errors)
+                eta = (monotonic() - started) / successes * remaining if successes >= 2 and not provider_blocked else None
+                stage('Generating Khmer speech', completed / total, eta)
+            refill()
+    _check_stop(stop)
+    if errors:
+        number, error = min(errors)
+        raise TTSError(f'Segment {number} failed. {error}')
+    return keys, memory_audio
+
+
+def _validate_audio(audio: bytes) -> None:
+    try:
+        samples = _decode_in_memory(audio)
+        if not len(samples) or not np.isfinite(samples).all() or not np.any(np.abs(samples) >= 0.008):
+            raise ValueError('Empty or silent audio')
+    except (av.error.FFmpegError, EOFError, ValueError, wave.Error) as exc:
+        raise TTSError('The speech provider returned invalid or silent audio.') from exc
+
+
+def _render_voice_track(
+    voiced: Sequence[tuple[Subtitle, str]],
+    read_audio: Callable[[int], bytes | None],
+    duration: float,
+    target: Path,
+    ffmpeg_binary: str | None,
+    stop: Event,
+) -> list[str]:
+    timeline = np.zeros(max(1, ceil(duration * _DUB_SAMPLE_RATE)), dtype=np.float32)
+    warnings = []
+    samples_per_ms = _DUB_SAMPLE_RATE / 1000
+    nudge = round(_MAX_NUDGE_MS * samples_per_ms)
+    starts = [cue.start_ms for cue, _ in voiced]
+    cursor_end = previous_source_end = rendered = 0
+    for index, (cue, _) in enumerate(voiced):
+        _check_stop(stop)
+        description = f'Segment {index + 1} at {cue.start_ms / 1000:.2f}s'
+        audio = read_audio(index)
+        if audio is None:
+            raise TTSError(f'{description} is missing or damaged. Retry to regenerate it.')
+        if not audio:
+            warnings.append(f'{description} had no speakable text.')
+            continue
+        next_start = voiced[index + 1][0].start_ms if index + 1 < len(voiced) else ceil(duration * 1000)
+        source_overlap = next_start < cue.end_ms
+        natural_start = round(cue.start_ms * samples_per_ms)
+        overlaps_previous = cue.start_ms < previous_source_end
+        start = natural_start if overlaps_previous else max(natural_start, cursor_end)
+        next_separate = bisect_left(starts, cue.end_ms, lo=index + 1)
+        hard_end = len(timeline)
+        if next_separate < len(starts):
+            # Allow the next separate cue a small delay near its own timestamp.
+            hard_end = min(hard_end, round(starts[next_separate] * samples_per_ms) + nudge)
+        preferred_end_ms = min(cue.end_ms + _SPILLOVER_MS, hard_end / samples_per_ms)
+        if not source_overlap:
+            preferred_end_ms = min(preferred_end_ms, next_start - _CUE_GUARD_GAP_MS)
+        available_ms = max(100, preferred_end_ms - start / samples_per_ms)
+        samples = _load_cue_samples(audio, target.parent / f'cue_{index}', available_ms=available_ms, ffmpeg_binary=ffmpeg_binary)
+        if start + len(samples) > len(timeline) and not overlaps_previous:
+            # Borrow a small amount of preceding silence near the end of the movie.
+            start = max(cursor_end, natural_start - nudge, min(start, len(timeline) - len(samples)))
+        end = start + len(samples)
+        if end > hard_end or start - natural_start > nudge or end > len(timeline):
+            warnings.append(f'{description} could not fit at up to {_MAX_TEMPO:.2f}× speed and was left out. Shorten the cue or adjust its timing.')
+            continue
+        if start != natural_start or len(samples) > round(available_ms * samples_per_ms):
+            warnings.append(f'{description} used nearby time to fit the full dialogue.')
+        timeline[start:end] += _apply_edge_fades(_normalize_cue_loudness(samples), _DUB_SAMPLE_RATE)
+        cursor_end = max(cursor_end, end)
+        previous_source_end = max(previous_source_end, cue.end_ms)
+        rendered += 1
+    if not rendered:
+        raise TTSError('No Khmer speech fits the movie. ' + (warnings[0] if warnings else 'Check the subtitle text and timing.'))
+    with wave.open(str(target), 'wb') as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(_DUB_SAMPLE_RATE)
+        for offset in range(0, len(timeline), 10 * _DUB_SAMPLE_RATE):
+            block = timeline[offset:offset + 10 * _DUB_SAMPLE_RATE]
+            peaks = np.abs(block) > 0.88
+            excess = block[peaks]
+            block[peaks] = np.sign(excess) * (0.88 + 0.12 * np.tanh((np.abs(excess) - 0.88) / 0.12))
+            wav.writeframesraw((block * 32767).astype('<i2').tobytes())
+    return warnings
 
 
 def _decode_in_memory(audio_bytes: bytes) -> np.ndarray:
+    is_wav = audio_bytes.startswith(b'RIFF') and audio_bytes[8:12] == b'WAVE'
+    if is_wav:
+        try:
+            with wave.open(io.BytesIO(audio_bytes), 'rb') as wav:
+                frames = wav.getnframes()
+                if (wav.getnchannels(), wav.getsampwidth(), wav.getframerate()) == (1, 2, _DUB_SAMPLE_RATE):
+                    pcm = wav.readframes(frames)
+                    if len(pcm) != 2 * frames:
+                        raise ValueError('Incomplete WAV')
+                    return np.frombuffer(pcm, dtype='<i2').astype(np.float32) / 32768.0
+        except wave.Error:
+            pass  # FFmpeg can decode WAV codecs the standard library does not handle.
     resampler = av.AudioResampler(format="flt", layout="mono", rate=_DUB_SAMPLE_RATE)
     chunks: list[np.ndarray] = []
-    with av.open(io.BytesIO(audio_bytes)) as container:
+    with av.open(io.BytesIO(audio_bytes), format='wav' if is_wav else None) as container:
         for frame in container.decode(audio=0):
             for resampled in resampler.resample(frame):
                 chunks.append(resampled.to_ndarray().reshape(-1))
@@ -700,7 +663,7 @@ def _load_cue_samples(
     audio_bytes: bytes,
     scratch_prefix: Path,
     *,
-    available_ms: int,
+    available_ms: float,
     ffmpeg_binary: str | None,
 ) -> np.ndarray:
     samples = _trim_silence(_decode_in_memory(audio_bytes), _DUB_SAMPLE_RATE)

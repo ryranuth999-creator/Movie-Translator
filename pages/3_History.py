@@ -12,10 +12,12 @@ from frontend.components import (
     download_srt,
     history_jobs,
     icon,
+    lazy_file_bytes,
     open_editor,
     page_heading,
     project_labels,
     rename_movie_project,
+    render_video_player,
     reset_movie,
     saved_dubbed_video,
     status_markup,
@@ -154,7 +156,7 @@ if job.status == "Completed":
         download_srt(job, workspace().preferences, key="download_history")
     if dubbed_path is not None:
         st.subheader("Khmer-dubbed video", anchor=False)
-        st.video(dubbed_path)
+        render_video_player(dubbed_path)
         cropped_res = upload_video_cropper(
             dubbed_path,
             load_settings(),
@@ -174,16 +176,15 @@ if job.status == "Completed":
             st.success("Khmer-dubbed video duration updated.")
             st.rerun()
         stem = Path(job.project.name).stem.removesuffix(".km")
-        with dubbed_path.open("rb") as handle:
-            st.download_button(
-                "Download Khmer-dubbed MP4",
-                handle,
-                f"{stem}.km.mp4",
-                mime="video/mp4",
-                icon=":material/download:",
-                key=f"download_history_mp4_{selected}",
-                on_click="ignore",
-            )
+        st.download_button(
+            "Download Khmer-dubbed MP4",
+            lazy_file_bytes(dubbed_path),
+            f"{stem}.km.mp4",
+            mime="video/mp4",
+            icon=":material/download:",
+            key=f"download_history_mp4_{selected}",
+            on_click="ignore",
+        )
 else:
     if job.error:
         st.error(job.error)

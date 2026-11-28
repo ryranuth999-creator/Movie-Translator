@@ -1,6 +1,7 @@
 import os
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from functools import lru_cache
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -10,7 +11,9 @@ OUTPUT_DIR = ROOT / "output"
 TRANSLATION_PROMPT = ROOT / "prompts" / "khmer_translation.txt"
 WHISPER_MODELS = ("tiny", "base", "small", "medium", "turbo", "large-v3")
 KHMER_VOICES: dict[str, str] = {
-    "auto": "Auto track all characters · Multi-voice Khmer (Free)",
+    "piseth-sreymom": "Piseth & Sreymom · Male & Female Voices (Fast, Free)",
+    "auto": "Auto voices · Piseth & Sreymom multi-character (Free)",
+    "gemini-auto": "Auto Gemini voices · Khmer pitch matching",
     "km-KH-SreymomNeural": "Sreymom · Single Female Voice (Fast, Free)",
     "km-KH-PisethNeural": "Piseth · Single Male Voice (Fast, Free)",
     "Kore": "Kore · Gemini Female",
@@ -81,12 +84,48 @@ class Settings:
     whisper_model: str = "small"
     whisper_device: str = "cpu"
     ffmpeg_binary: str | None = None
+    tts_workers: int = 2
+    translation_workers: int = 2
+    gemini_tts_rpm: int = 12
+    gemini_translation_rpm: int = 30
+
+
+@lru_cache(maxsize=2)
+def _dotenv(path: Path, modified: int | None) -> dict:
+    from dotenv import dotenv_values
+
+    return dotenv_values(path)
+
+
+def _integer(values: dict, name: str, default: int, maximum: int) -> int:
+    try:
+        return min(maximum, max(1, int(values.get(name) or default)))
+    except (TypeError, ValueError):
+        return default
+
+
+def _streamlit_secrets() -> dict[str, str]:
+    """Read top-level string/int settings from Streamlit Community Cloud secrets if available."""
+    try:
+        import streamlit as st
+
+        secrets = st.secrets
+        return {
+            str(key): str(value)
+            for key, value in secrets.items()
+            if isinstance(value, (str, int, float))
+        }
+    except Exception:
+        return {}
 
 
 def load_settings() -> Settings:
-    from dotenv import dotenv_values
-
-    values = {**dotenv_values(ROOT / ".env"), **os.environ}
+    path = ROOT / ".env"
+    values = {
+        **_dotenv(path, path.stat().st_mtime_ns if path.is_file() else None),
+        **_streamlit_secrets(),
+        **os.environ,
+    }
     defaults = Settings()
     return Settings(
         gemini_api_key=(values.get("GEMINI_API_KEY") or "").strip(),
@@ -95,6 +134,10 @@ def load_settings() -> Settings:
         whisper_model=(values.get("WHISPER_MODEL") or "").strip() or defaults.whisper_model,
         whisper_device=(values.get("WHISPER_DEVICE") or "").strip() or defaults.whisper_device,
         ffmpeg_binary=(values.get("FFMPEG_BINARY") or "").strip() or None,
+        tts_workers=_integer(values, "GEMINI_TTS_WORKERS", defaults.tts_workers, 8),
+        translation_workers=_integer(values, "GEMINI_TRANSLATION_WORKERS", defaults.translation_workers, 8),
+        gemini_tts_rpm=_integer(values, "GEMINI_TTS_RPM", defaults.gemini_tts_rpm, 60_000),
+        gemini_translation_rpm=_integer(values, "GEMINI_TRANSLATION_RPM", defaults.gemini_translation_rpm, 60_000),
     )
 
 

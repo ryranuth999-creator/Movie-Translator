@@ -96,7 +96,12 @@ class DemoWorkspace:
     def jobs(self) -> list[DemoJob]:
         self._finish_ready_jobs(monotonic())
         if self._output_dir is not None:
-            for project in list_projects(self._output_dir):
+            projects = list_projects(self._output_dir)
+            saved_ids = {project.id for project in projects}
+            for identifier, job in list(self._jobs.items()):
+                if job.saved and identifier not in saved_ids:
+                    self._jobs.pop(identifier)
+            for project in projects:
                 current = self._jobs.get(project.id)
                 if current is None or not current.saved or current.project != project:
                     revision = current.revision + 1 if current else 0

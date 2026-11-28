@@ -5,6 +5,7 @@ from sqlite3 import Error as DatabaseError
 import streamlit as st
 
 from config.settings import KHMER_VOICES, OUTPUT_DIR, SOURCE_LANGUAGES, language_label, load_settings
+from core.dub_store import DUB_ACTIVE, DUB_RESUMABLE
 from core.job_store import ACTIVE, STAGES, TranslationJob
 from core.subtitle_generator import generate_srt
 from frontend.components import (
@@ -18,12 +19,19 @@ from frontend.components import (
     crop_video_file,
     cue_columns,
     download_srt,
+    dub_mix_controls,
+    dub_progress,
+    dub_voice_controls,
     history_jobs,
     icon,
+    lazy_file_bytes,
     open_editor,
+    parse_dub_voices,
+    render_video_player,
     reset_movie,
-    saved_dubbed_video,
+    saved_dub_controls,
     saved_source_video,
+    stage_video_for_playback,
     status_markup,
     subtitle_frame,
     translation_worker,
@@ -31,7 +39,7 @@ from frontend.components import (
     video_trimmer,
     workspace,
 )
-from frontend.demo import SAMPLE_VIDEO
+from frontend.demo import SAMPLE_VIDEO, DemoJob
 from services.ffmpeg_service import FFmpegError
 from services.tts_service import TTSError, is_edge_voice
 
@@ -67,7 +75,7 @@ def progress_strip(job: TranslationJob | None) -> None:
         st.error(job.error)
 
 
-@st.fragment(run_every=1.2)
+@st.fragment(run_every=1.5)
 def live_progress(identifier: str) -> None:
     job = translation_worker().store.get(identifier)
     if job is None or job.status not in ACTIVE:
@@ -113,9 +121,12 @@ if active_id is None and video is None and not st.session_state.get("new_transla
 
 active = worker.store.get(active_id) if active_id else None
 running = active is not None and active.status in ACTIVE
-saved = next((job for job in session.jobs() if job.project.id == active_id), None) if active_id else None
+saved = (
+    next((job for job in recent_jobs if job.project.id == active_id and isinstance(job, DemoJob)), None)
+    if active_id
+    else None
+)
 saved_video_path = saved_source_video(active_id) if active_id else None
-dubbed_video_path = saved_dubbed_video(active_id) if active_id else None
 
 cropped_upload_str = st.session_state.get("cropped_upload_path")
 cropped_upload = Path(cropped_upload_str) if cropped_upload_str and Path(cropped_upload_str).is_file() else None
@@ -124,10 +135,10 @@ active_media = cropped_upload or (
 )
 
 safe_id = "".join(ch for ch in (active_id or "movie") if ch.isalnum() or ch in ("-", "_")) or "movie"
-dub_job_key = f"nle_{safe_id}"
+dub_job_key = safe_id
 dub_output_path = OUTPUT_DIR / "dubbed" / f"{safe_id}.km.mp4"
 dub_job = dub_worker.get(dub_job_key)
-dub_running = dub_job is not None and dub_job.status == "In progress"
+dub_running = dub_job is not None and dub_job.status in DUB_ACTIVE
 
 project_name = (
     video.name if video is not None else (saved.project.name if saved else (active.project.name if active else "Untitled"))
@@ -177,11 +188,16 @@ with bin_col:
 
         # Ensure language & voice defaults exist even when viewing other tabs
         selected_language = st.session_state.get("movie_source_language", "auto")
-        selected_voice = st.session_state.get(f"nle_voice_{safe_id}", "auto")
-        audio_mode = st.session_state.get(f"nle_audio_mode_{safe_id}", "Keep low")
-        keep_background = audio_mode != "Replace"
-        use_result_crop = st.session_state.get(f"nle_res_crop_toggle_{safe_id}", False)
-        active_result_crop: tuple[int, int, int, int] | None = None
+        options_key = f"nle_dub_options_{safe_id}"
+        if dub_job is not None and saved is not None and options_key not in st.session_state:
+            st.session_state[options_key] = saved_dub_controls(dub_job_key, saved.project.subtitles)
+        dub_options = st.session_state.get(options_key, {})
+        selected_voice = dub_options.get("voice", "auto")
+        keep_background = dub_options.get("keep_background", True)
+        background_volume = dub_options.get("background_volume", 0.18)
+        voice_volume = dub_options.get("voice_volume", 1.0)
+        overrides_text = dub_options.get("overrides", "")
+        active_result_crop = dub_options.get("crop")
 
         if tool_tab == "Media":
             m_head, m_new = st.columns([2.2, 1], vertical_alignment="center")
@@ -254,6 +270,7 @@ with bin_col:
             selected_voice = st.selectbox(
                 "Khmer voice",
                 list(KHMER_VOICES),
+                index=list(KHMER_VOICES).index(selected_voice),
                 format_func=KHMER_VOICES.__getitem__,
                 key=f"nle_voice_{safe_id}",
                 disabled=dub_running,
@@ -261,28 +278,35 @@ with bin_col:
             audio_mode = st.segmented_control(
                 "Original movie audio",
                 ["Keep low", "Replace"],
-                default="Keep low",
+                default="Keep low" if keep_background else "Replace",
                 key=f"nle_audio_mode_{safe_id}",
                 disabled=dub_running,
             )
             keep_background = audio_mode != "Replace"
+            background_volume, voice_volume = dub_mix_controls(
+                f"nle_{safe_id}", keep_background, dub_running, background_volume, voice_volume,
+            )
+            overrides_text = dub_voice_controls(f"nle_{safe_id}", selected_voice, dub_running, overrides_text)
             use_result_crop = st.toggle(
                 "Crop result video on export",
-                value=False,
+                value=bool(active_result_crop),
                 key=f"nle_res_crop_toggle_{safe_id}",
                 disabled=dub_running,
             )
+            active_result_crop = None
             if use_result_crop:
                 crop_src = dub_output_path if dub_output_path.is_file() else active_media
                 box = _render_crop_controls(crop_src, key_prefix=f"nle_res_{safe_id}", disabled=dub_running)
                 if any(box):
                     active_result_crop = box
+            st.session_state[options_key] = {
+                "voice": selected_voice, "keep_background": keep_background, "background_volume": background_volume,
+                "voice_volume": voice_volume, "overrides": overrides_text, "crop": active_result_crop,
+            }
             if dub_running:
                 _live_dub_progress(dub_job_key)
-            elif dub_job is not None and dub_job.status == "Failed" and dub_job.error:
-                st.error(dub_job.error)
-            elif dub_job is not None and dub_job.status == "Completed":
-                st.success("Khmer-dubbed MP4 is ready in Player & Export.")
+            else:
+                dub_progress(dub_job_key, dub_job, settings)
 
         elif tool_tab == "Crop":
             st.html('<div class="studio-section-title">Crop Video Frame</div>')
@@ -370,18 +394,13 @@ with player_col:
             key=f"nle_player_mode_{safe_id}",
         )
 
+        orig_dur = _get_video_duration_seconds(active_media) if active_media is not None else None
         if player_mode == "Khmer-Dubbed MP4" and dub_output_path.is_file():
-            st.video(dub_output_path)
+            render_video_player(dub_output_path)
             dub_dur = _get_video_duration_seconds(dub_output_path)
             st.caption(f"Khmer-dubbed output · {_format_mmss(dub_dur) if dub_dur else 'Ready'}")
         elif active_media is not None:
-            if isinstance(active_media, Path):
-                suffix = active_media.suffix.lower().lstrip(".")
-                st.video(active_media, format=VIDEO_TYPES.get(suffix, "video/mp4"))
-            else:
-                suffix = Path(active_media.name).suffix.lower().lstrip(".")
-                st.video(active_media, format=VIDEO_TYPES[suffix])
-            orig_dur = _get_video_duration_seconds(active_media)
+            render_video_player(active_media)
             st.caption(f"{project_name} · {_format_mmss(orig_dur) if orig_dur else ''}")
         else:
             st.html(
@@ -436,21 +455,25 @@ with st.container(border=True, key="nle_timeline_panel"):
         ):
             try:
                 video_name = active_media.name if hasattr(active_media, "name") else saved.project.name
+                _, staged = stage_video_for_playback(active_media)
                 dub_worker.start(
                     dub_job_key,
-                    active_media,
+                    staged or active_media,
                     video_name,
                     saved.project.subtitles,
                     dub_output_path,
                     settings,
                     voice=selected_voice,
                     keep_background_audio=keep_background,
+                    background_volume=background_volume,
+                    voice_volume=voice_volume,
                     crop=active_result_crop,
+                    voice_overrides=parse_dub_voices(overrides_text, len(saved.project.subtitles)),
                 )
                 st.rerun()
             except (TTSError, FFmpegError, ValueError) as exc:
                 st.error(str(exc))
-            except OSError:
+            except (OSError, DatabaseError):
                 st.error("Could not stage the video for dubbing.")
 
     with t3:
@@ -466,33 +489,34 @@ with st.container(border=True, key="nle_timeline_panel"):
     with t5:
         if not dub_running and dub_output_path.is_file():
             download_name = f"{Path(project_name).stem.removesuffix('.km')}.km.mp4"
-            with dub_output_path.open("rb") as handle:
-                st.download_button(
-                    "Export MP4",
-                    handle,
-                    download_name,
-                    mime="video/mp4",
-                    type="primary",
-                    icon=":material/download:",
-                    key=f"nle_export_mp4_{safe_id}",
-                    on_click="ignore",
-                    width="stretch",
-                )
+            st.download_button(
+                "Export MP4",
+                lazy_file_bytes(dub_output_path),
+                download_name,
+                mime="video/mp4",
+                type="primary",
+                icon=":material/download:",
+                key=f"nle_export_mp4_{safe_id}",
+                on_click="ignore",
+                width="stretch",
+            )
         else:
             st.button("Export MP4", icon=":material/download:", width="stretch", disabled=True)
 
     if running and tool_tab != "AI Translation":
         live_progress(active.project.id)
-    elif dub_running and tool_tab != "Audio Dub":
-        _live_dub_progress(dub_job_key)
-    elif active and active.error and tool_tab != "AI Translation":
+    if tool_tab != "Audio Dub" and dub_job is not None:
+        if dub_running:
+            _live_dub_progress(dub_job_key)
+        elif dub_job.status in DUB_RESUMABLE:
+            dub_progress(dub_job_key, dub_job, settings)
+    if active and active.error and tool_tab != "AI Translation":
         st.error(active.error)
 
-    total_sec = _get_video_duration_seconds(active_media) if active_media is not None else None
     render_nle_timeline(
         project_name,
         saved.project.subtitles if saved else (),
-        total_sec,
+        orig_dur,
         dub_output_path.is_file(),
     )
 

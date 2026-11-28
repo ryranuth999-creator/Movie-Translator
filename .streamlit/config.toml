@@ -17,7 +17,6 @@ backgroundColor = "#11151b"
 secondaryBackgroundColor = "#1a2029"
 
 [server]
-address = "localhost"
 enableStaticServing = true
 maxUploadSize = 700
 
