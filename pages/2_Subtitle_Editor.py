@@ -4,7 +4,7 @@ from pathlib import Path
 
 import streamlit as st
 
-from config.settings import language_label, load_settings, normalize_source_language
+from config.settings import language_label, normalize_source_language, session_settings
 from core.subtitle_editor import build_cue, import_srt, matching_indexes, merge_cues
 from core.subtitle_generator import generate_webvtt
 from frontend.components import (
@@ -132,7 +132,7 @@ with st.container(key="editor_controls"):
         name,
         draft.cues,
         resolve_preview_video(project_key, job),
-        load_settings(),
+        session_settings(st.session_state),
         key_prefix="editor",
     )
 

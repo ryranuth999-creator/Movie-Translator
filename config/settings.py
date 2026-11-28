@@ -105,16 +105,20 @@ def _integer(values: dict, name: str, default: int, maximum: int) -> int:
 
 
 def _streamlit_secrets() -> dict[str, str]:
-    """Read top-level string/int settings from Streamlit Community Cloud secrets if available."""
+    """Read settings from Streamlit Community Cloud secrets (top-level or nested sections)."""
     try:
+        from collections.abc import Mapping
         import streamlit as st
 
-        secrets = st.secrets
-        return {
-            str(key): str(value)
-            for key, value in secrets.items()
-            if isinstance(value, (str, int, float))
-        }
+        result: dict[str, str] = {}
+        for key, value in st.secrets.items():
+            if isinstance(value, (str, int, float)):
+                result[str(key).strip().upper()] = str(value)
+            elif isinstance(value, Mapping):
+                for sub_key, sub_val in value.items():
+                    if isinstance(sub_val, (str, int, float)):
+                        result.setdefault(str(sub_key).strip().upper(), str(sub_val))
+        return result
     except Exception:
         return {}
 

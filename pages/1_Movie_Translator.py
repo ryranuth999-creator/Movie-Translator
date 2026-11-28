@@ -4,7 +4,7 @@ from sqlite3 import Error as DatabaseError
 
 import streamlit as st
 
-from config.settings import KHMER_VOICES, OUTPUT_DIR, SOURCE_LANGUAGES, language_label, load_settings
+from config.settings import KHMER_VOICES, OUTPUT_DIR, SOURCE_LANGUAGES, language_label, session_settings
 from core.dub_store import DUB_ACTIVE, DUB_RESUMABLE
 from core.job_store import ACTIVE, STAGES, TranslationJob
 from core.subtitle_generator import generate_srt
@@ -107,7 +107,7 @@ def render_nle_timeline(name: str, subtitles: tuple, total_seconds: float | None
     )
 
 
-settings = load_settings()
+settings = session_settings(st.session_state)
 worker = translation_worker()
 session = workspace()
 dub_worker = _dub_worker()
@@ -503,6 +503,8 @@ with st.container(border=True, key="nle_timeline_panel"):
         else:
             st.button("Export MP4", icon=":material/download:", width="stretch", disabled=True)
 
+    if not settings.gemini_api_key:
+        st.warning("AI Translation is disabled until `GEMINI_API_KEY` is configured in Streamlit Cloud Secrets or in **Settings**.")
     if running and tool_tab != "AI Translation":
         live_progress(active.project.id)
     if tool_tab != "Audio Dub" and dub_job is not None:

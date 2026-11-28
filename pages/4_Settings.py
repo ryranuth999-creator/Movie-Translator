@@ -1,6 +1,6 @@
 import streamlit as st
 
-from config.settings import load_settings
+from config.settings import load_settings, session_settings
 from frontend.components import icon, page_heading, status_markup, workspace
 from frontend.demo import DemoPreferences
 
@@ -8,7 +8,8 @@ from frontend.demo import DemoPreferences
 page_heading("Settings", "Check processing configuration and set subtitle preferences.")
 
 session = workspace()
-settings = load_settings()
+server_settings = load_settings()
+settings = session_settings(st.session_state)
 if notice := st.session_state.pop("demo_settings_notice", None):
     st.success(notice)
 
@@ -27,6 +28,43 @@ with preferences:
         if session.preferences != DemoPreferences() and st.button("Reset preferences", icon=":material/restart_alt:"):
             session.preferences = DemoPreferences()
             st.session_state["demo_settings_notice"] = "Default preferences restored."
+            st.rerun()
+
+    with st.container(border=True, key="session_api_key_card"):
+        st.subheader("Gemini API Key (this session)", anchor=False)
+        if server_settings.gemini_api_key:
+            st.caption("A server API key is already configured via `.env` or Streamlit Cloud Secrets.")
+        else:
+            st.caption("Paste your Gemini API key below to unlock AI Translation right away, or set `GEMINI_API_KEY` in Streamlit Cloud Secrets.")
+        with st.form("session_api_key_form", border=False):
+            entered_key = st.text_input(
+                "GEMINI_API_KEY",
+                type="password",
+                placeholder="AIza...",
+                help="Kept only in your current browser session memory; never written to disk.",
+            )
+            save_col, clear_col = st.columns(2)
+            save_key = save_col.form_submit_button("Use key", type="primary", icon=":material/key:", width="stretch")
+            clear_key = clear_col.form_submit_button(
+                "Clear session key",
+                disabled="gemini_api_key" not in st.session_state.get("settings_overrides", {}),
+                width="stretch",
+            )
+        if save_key:
+            cleaned = entered_key.strip()
+            if not cleaned:
+                st.error("Paste a non-empty Gemini API key.")
+            else:
+                overrides = dict(st.session_state.get("settings_overrides", {}))
+                overrides["gemini_api_key"] = cleaned
+                st.session_state["settings_overrides"] = overrides
+                st.session_state["demo_settings_notice"] = "Session Gemini API key applied. You can start AI Translation now."
+                st.rerun()
+        elif clear_key:
+            overrides = dict(st.session_state.get("settings_overrides", {}))
+            overrides.pop("gemini_api_key", None)
+            st.session_state["settings_overrides"] = overrides
+            st.session_state["demo_settings_notice"] = "Session API key cleared."
             st.rerun()
 
 with context:
