@@ -20,7 +20,15 @@ from core.audio_extractor import get_video_duration
 from core.dubbing_jobs import DubbingWorker
 from core.video_dubber import _normalize_cue_loudness, _render_voice_track, _trim_silence, dub_video, estimate_pitch_hz
 from models.subtitle_model import Subtitle
-from services.ffmpeg_service import FFmpegError, build_crop_filter, crop_video, resolve_ffmpeg, trim_video
+from services.ffmpeg_service import (
+    FFmpegError,
+    build_crop_filter,
+    crop_video,
+    is_browser_playable_video,
+    resolve_ffmpeg,
+    transcode_for_browser,
+    trim_video,
+)
 from services.tts_service import GeminiTTSService, TTSError, TTSQuotaError
 
 
@@ -498,3 +506,34 @@ class VideoDubbingTests(TestCase):
             trimmed_duration = get_video_duration(trimmed, "mp4")
             self.assertGreater(trimmed_duration, 1.2)
             self.assertLess(trimmed_duration, 1.8)
+
+    def test_non_h264_videos_are_detected_and_transcoded_for_browser_playback(self):
+        ffmpeg = resolve_ffmpeg()
+        self.assertTrue(is_browser_playable_video(self.movie))
+        with TemporaryDirectory() as directory:
+            mpeg4_src = Path(directory) / "mpeg4.mp4"
+            subprocess.run(
+                [
+                    ffmpeg, "-v", "error", "-f", "lavfi", "-i", "color=s=96x64:r=10:d=1.5",
+                    "-f", "lavfi", "-i", "sine=frequency=220:d=1.5",
+                    "-c:v", "mpeg4", "-c:a", "aac", str(mpeg4_src),
+                ],
+                check=True,
+            )
+            self.assertFalse(is_browser_playable_video(mpeg4_src))
+
+            converted = Path(directory) / "browser.mp4"
+            transcode_for_browser(mpeg4_src, converted)
+            self.assertTrue(is_browser_playable_video(converted))
+
+            dubbed = Path(directory) / "dubbed_from_mpeg4.mp4"
+            dub_video(
+                mpeg4_src,
+                mpeg4_src.name,
+                (Subtitle(100, 900, "សួស្តី", "Hi"),),
+                dubbed,
+                Settings(),
+                voice="km-KH-SreymomNeural",
+                synthesize=lambda text, voice: make_sine_wav(0.5),
+            )
+            self.assertTrue(is_browser_playable_video(dubbed))

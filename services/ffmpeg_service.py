@@ -247,6 +247,81 @@ def crop_video(
         raise FFmpegError("FFmpeg could not write the cropped video file.") from exc
 
 
+_BROWSER_PLAYABLE_PIX_FMTS = {"yuv420p", "yuvj420p", None}
+_BROWSER_MP4_AUDIO = {"aac", "mp3", "opus"}
+
+
+def is_browser_playable_video(source: Path) -> bool:
+    """Return True only when the container and video/audio codecs play natively in all desktop browsers."""
+    if not source.is_file():
+        return False
+    suffix = source.suffix.lower()
+    if suffix not in (".mp4", ".m4v", ".webm"):
+        return False
+    try:
+        import av
+
+        with av.open(str(source)) as container:
+            if not container.streams.video:
+                return False
+            v_ctx = container.streams.video[0].codec_context
+            v_codec = (v_ctx.name or "").lower()
+            pix_fmt = getattr(v_ctx, "pix_fmt", None)
+            if suffix == ".webm":
+                return v_codec in ("vp8", "vp9", "av1")
+            if v_codec != "h264" or pix_fmt not in _BROWSER_PLAYABLE_PIX_FMTS:
+                return False
+            if container.streams.audio:
+                a_codec = (container.streams.audio[0].codec_context.name or "").lower()
+                if a_codec not in _BROWSER_MP4_AUDIO:
+                    return False
+            return True
+    except Exception:
+        return True
+
+
+def transcode_for_browser(
+    source: Path,
+    target: Path,
+    *,
+    binary: str | None = None,
+    crf: int = 25,
+    preset: str = "veryfast",
+    timeout: float | None = None,
+) -> Path:
+    """Transcode an HEVC/non-H.264/MKV/AVI video into a browser-compatible H.264 yuv420p MP4 atomically."""
+    executable = resolve_ffmpeg(binary)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    base = [
+        executable, "-hide_banner", "-loglevel", "error", "-nostdin", "-nostats", "-xerror", "-y",
+        "-i", str(source.resolve()),
+        "-map", "0:V:0", "-map", "0:a:0?",
+        "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+        "-c:v", "libx264", "-preset", preset, "-crf", str(crf), "-pix_fmt", "yuv420p",
+    ]
+    tail = ["-movflags", "+faststart", "-f", "mp4"]
+    try:
+        with NamedTemporaryFile(dir=target.parent, suffix=".mp4", delete=False) as handle:
+            scratch = Path(handle.name)
+        try:
+            try:
+                _run_ffmpeg(
+                    [*base, "-c:a", "copy", *tail, str(scratch.resolve())],
+                    action="convert the video for browser playback", timeout=timeout,
+                )
+            except FFmpegError:
+                _run_ffmpeg(
+                    [*base, "-c:a", "aac", "-b:a", "128k", *tail, str(scratch.resolve())],
+                    action="convert the video for browser playback", timeout=timeout,
+                )
+            scratch.replace(target)
+            return target
+        finally:
+            scratch.unlink(missing_ok=True)
+    except OSError as exc:
+        raise FFmpegError("FFmpeg could not write the browser-compatible preview video.") from exc
+
+
 def mux_dubbed_video(
     video: Path,
     dubbed_audio: Path,
@@ -312,7 +387,7 @@ def mux_dubbed_video(
                      "-pix_fmt", "yuv420p", *tail, str(scratch.resolve())],
                     action="export the cropped dubbed video", timeout=timeout,
                 )
-            else:
+            elif is_browser_playable_video(video):
                 try:
                     _run_ffmpeg(
                         [*base, "-c:v", "copy", *tail, str(scratch.resolve())],
@@ -320,10 +395,18 @@ def mux_dubbed_video(
                     )
                 except FFmpegError:
                     _run_ffmpeg(
-                        [*base, "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+                        [*base, "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+                         "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
                          "-pix_fmt", "yuv420p", *tail, str(scratch.resolve())],
                         action="export the dubbed video", timeout=timeout,
                     )
+            else:
+                _run_ffmpeg(
+                    [*base, "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+                     "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+                     "-pix_fmt", "yuv420p", *tail, str(scratch.resolve())],
+                    action="export the dubbed video", timeout=timeout,
+                )
             if publish:
                 publish(scratch, target)
             else:

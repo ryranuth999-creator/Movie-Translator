@@ -23,7 +23,13 @@ from core.subtitle_generator import generate_ass, generate_srt
 from core.translation_jobs import TranslationJobs
 from frontend.demo import DemoJob, DemoPreferences, DemoWorkspace
 from models.subtitle_model import Subtitle
-from services.ffmpeg_service import FFmpegError, crop_video, trim_video
+from services.ffmpeg_service import (
+    FFmpegError,
+    crop_video,
+    is_browser_playable_video,
+    transcode_for_browser,
+    trim_video,
+)
 from services.local_media_server import LocalMediaServer
 from services.tts_service import TTSError, is_edge_voice
 from utils.file_manager import delete_project, normalize_renamed_filename, rename_project, stage_upload, temporary_folder
@@ -159,6 +165,38 @@ def stage_video_for_playback(video: object | None) -> tuple[str | object | None,
     return video, None
 
 
+@st.cache_data(max_entries=32, show_spinner=False)
+def _cached_is_browser_playable(path_str: str, mtime_ns: int, size: int) -> bool:
+    return is_browser_playable_video(Path(path_str))
+
+
+def _ensure_browser_playable_path(local_path: Path) -> Path:
+    """Convert non-H.264 videos (e.g. HEVC/H.265, MKV, AVI) once into a cached H.264 MP4 for browser preview."""
+    try:
+        stat = local_path.stat()
+    except OSError:
+        return local_path
+    if _cached_is_browser_playable(str(local_path), stat.st_mtime_ns, stat.st_size):
+        return local_path
+
+    try:
+        _UPLOAD_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return local_path
+    digest = sha256(f"h264|{local_path.resolve()}|{stat.st_mtime_ns}|{stat.st_size}".encode("utf-8")).hexdigest()[:16]
+    converted = _UPLOAD_CACHE_DIR / f"h264_{digest}.mp4"
+    if converted.is_file() and converted.stat().st_size > 0:
+        return converted
+
+    with st.spinner("Converting video codec (HEVC/non-H.264 → H.264) for browser preview…"):
+        try:
+            transcode_for_browser(local_path, converted)
+            _prune_dir(_UPLOAD_CACHE_DIR, _MAX_UPLOAD_CACHE_FILES + 4, keep=converted)
+            return converted
+        except FFmpegError:
+            return local_path
+
+
 def render_video_player(
     video: object | None,
     *,
@@ -166,10 +204,16 @@ def render_video_player(
     subtitles: object = None,
     start_time: int = 0,
 ) -> None:
-    """Render st.video via static file serving when possible so large MP4s never stall reruns."""
+    """Render st.video via static/Range serving and auto-convert HEVC/non-H.264 videos for browser playback."""
     if video is None:
         return
     source, local_path = stage_video_for_playback(video)
+    if local_path is not None and local_path.is_file():
+        playable = _ensure_browser_playable_path(local_path)
+        if playable != local_path:
+            source = _url_for_local_video(playable)
+            local_path = playable
+            format = "video/mp4"
     if format is None:
         ref_name = local_path.name if local_path is not None else getattr(video, "name", "movie.mp4")
         suffix = Path(str(ref_name)).suffix.lower().lstrip(".")
