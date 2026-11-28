@@ -88,6 +88,8 @@ class Settings:
     translation_workers: int = 2
     gemini_tts_rpm: int = 12
     gemini_translation_rpm: int = 30
+    telegram_bot_token: str = field(default="", repr=False)
+    telegram_chat_id: str = ""
 
 
 @lru_cache(maxsize=2)
@@ -142,6 +144,8 @@ def load_settings() -> Settings:
         translation_workers=_integer(values, "GEMINI_TRANSLATION_WORKERS", defaults.translation_workers, 8),
         gemini_tts_rpm=_integer(values, "GEMINI_TTS_RPM", defaults.gemini_tts_rpm, 60_000),
         gemini_translation_rpm=_integer(values, "GEMINI_TRANSLATION_RPM", defaults.gemini_translation_rpm, 60_000),
+        telegram_bot_token=(values.get("TELEGRAM_BOT_TOKEN") or "").strip(),
+        telegram_chat_id=str(values.get("TELEGRAM_CHAT_ID") or "").strip(),
     )
 
 

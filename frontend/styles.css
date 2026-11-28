@@ -322,3 +322,53 @@
         min-width: 0;
     }
 }
+
+
+/* Auth Gate (Login / Register) */
+.auth-hero {
+  text-align: center;
+  margin: 1.5rem 0 1rem;
+}
+.auth-brand-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 3rem;
+  height: 3rem;
+  border-radius: 0.75rem;
+  background: rgba(40, 224, 185, 0.14);
+  border: 1px solid rgba(40, 224, 185, 0.35);
+  color: #28e0b9;
+  margin-bottom: 0.65rem;
+}
+.auth-brand-icon .cinema-icon {
+  font-size: 1.6rem;
+}
+.auth-hero h1 {
+  font-size: 1.45rem;
+  font-weight: 700;
+  margin: 0 0 0.35rem;
+  color: #edf2f7;
+}
+.auth-hero p {
+  font-size: 0.88rem;
+  color: #9aa7b8;
+  margin: 0;
+}
+.sidebar-user {
+  margin-top: 0.75rem;
+  margin-bottom: 0.4rem;
+  padding: 0.55rem 0.7rem;
+  border-radius: 0.45rem;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid #2a323e;
+}
+.sidebar-user strong {
+  display: block;
+  font-size: 0.85rem;
+  color: #edf2f7;
+}
+.sidebar-user small {
+  color: #28e0b9;
+  font-size: 0.76rem;
+}

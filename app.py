@@ -1,10 +1,14 @@
 import streamlit as st
 
+from frontend.auth_ui import render_auth_gate, render_sidebar_account
 from frontend.components import DASHBOARD, EDITOR, HISTORY, SETTINGS, TRANSLATOR, icon, load_styles
 
 
 st.set_page_config(page_title="Khmer Movie Translator", page_icon=":material/movie:", layout="wide")
 load_styles()
+
+if not render_auth_gate():
+    st.stop()
 
 destinations = (
     st.Page(DASHBOARD, title="Dashboard", icon=":material/dashboard:", default=True),
@@ -28,5 +32,6 @@ with st.sidebar:
         '<div class="sidebar-mode"><i></i><span><strong>Local workspace</strong>'
         '<small>Any language to Khmer</small></span></div>'
     )
+    render_sidebar_account()
 
 page.run()
