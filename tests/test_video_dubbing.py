@@ -29,7 +29,7 @@ from services.ffmpeg_service import (
     transcode_for_browser,
     trim_video,
 )
-from services.tts_service import GeminiTTSService, TTSError, TTSQuotaError
+from services.tts_service import EdgeTTSService, GeminiTTSService, TTSError, TTSQuotaError
 
 
 def make_sine_wav(seconds: float = 0.6, sample_rate: int = 24_000, freq: float = 440.0) -> bytes:
@@ -245,7 +245,7 @@ class VideoDubbingTests(TestCase):
         self.assertEqual(api.return_value.synthesize.call_args.args[0], cues[1].text)
         api.return_value.synthesize.assert_called_once()
 
-    def test_voice_track_keeps_genuine_overlap_and_reports_unfittable_dialogue(self):
+    def test_voice_track_enforces_strict_timing_no_overlap_and_no_skipped_cues(self):
         root = Path(self.enterContext(TemporaryDirectory()))
         cues = [
             (Subtitle(100, 900, "បង"), "Kore"),
@@ -254,18 +254,37 @@ class VideoDubbingTests(TestCase):
             (Subtitle(1800, 2100, "អរគុណ"), "Puck"),
         ]
         frequencies = (320, 700, 500, 900)
-        audio = [make_sine_wav(seconds, freq=freq) for seconds, freq in zip((.7, .45, 2, .25), frequencies)]
+        audio = [make_sine_wav(seconds, freq=freq) for seconds, freq in zip((.7, .45, 0.5, .25), frequencies)]
         track = root / "voice.wav"
         warnings = _render_voice_track(cues, audio.__getitem__, 2.3, track, None, Event())
-        self.assertTrue(any("Segment 3" in line and "could not fit" in line for line in warnings))
+        self.assertTrue(any("Segment 3" in line and "sped up" in line for line in warnings))
         with wave.open(str(track), "rb") as wav:
             self.assertEqual(wav.getnframes(), 55_200)
             samples = np.frombuffer(wav.readframes(wav.getnframes()), dtype="<i2")
-        overlap = samples[14_400:16_800].astype(float)
-        spectrum = np.abs(np.fft.rfft(overlap))
-        self.assertGreater(spectrum[32], 1e6)
-        self.assertGreater(spectrum[70], 1e6)
-        self.assertFalse(np.any(samples[33_600:42_000]))
+
+        sr = 24_000
+        # 1) Never speak before the first character starts (0..100 ms must be silent)
+        self.assertFalse(np.any(samples[: int(0.100 * sr)]))
+        # 2) Never speak after the last character finishes (2100..2300 ms must be silent)
+        self.assertFalse(np.any(samples[int(2.100 * sr) :]))
+        # 3) Never speak in silent gaps between scenes (1100..1400 ms and 1550..1800 ms must be silent)
+        self.assertFalse(np.any(samples[int(1.100 * sr) : int(1.400 * sr)]))
+        self.assertFalse(np.any(samples[int(1.550 * sr) : int(1.800 * sr)]))
+        # 4) Segment 3 (1400..1550 ms) is compressed to fit rather than skipped
+        self.assertTrue(np.any(samples[int(1.400 * sr) : int(1.550 * sr)]))
+        # 5) No overlap between Character 1 (320 Hz) and Character 2 (700 Hz):
+        #    during 500..850 ms only Character 2 (700 Hz) should be present, not 320 Hz.
+        char2_slice = samples[int(0.500 * sr) : int(0.850 * sr)].astype(float)
+        freqs = np.fft.rfftfreq(len(char2_slice), d=1.0 / sr)
+        spec = np.abs(np.fft.rfft(char2_slice))
+        dom_freq = float(freqs[int(np.argmax(spec))])
+        self.assertAlmostEqual(dom_freq, 700.0, delta=25.0)
+        #    during 120..400 ms only Character 1 (320 Hz) should be present.
+        char1_slice = samples[int(0.120 * sr) : int(0.400 * sr)].astype(float)
+        freqs1 = np.fft.rfftfreq(len(char1_slice), d=1.0 / sr)
+        spec1 = np.abs(np.fft.rfft(char1_slice))
+        dom_freq1 = float(freqs1[int(np.argmax(spec1))])
+        self.assertAlmostEqual(dom_freq1, 320.0, delta=25.0)
 
     def test_dub_video_exports_mp4_with_background_and_replace_modes(self):
         cues = (
@@ -537,3 +556,27 @@ class VideoDubbingTests(TestCase):
                 synthesize=lambda text, voice: make_sine_wav(0.5),
             )
             self.assertTrue(is_browser_playable_video(dubbed))
+
+    def test_edge_tts_recovers_with_text_variant_and_voice_fallback(self):
+        seen: list[tuple[str, str]] = []
+        audio = make_sine_wav(0.25)
+
+        async def fake_fetch(module, text: str, voice_spec: str) -> bytes:
+            seen.append((text, voice_spec))
+            # Fail Piseth completely, succeed once fallback reaches Sreymom
+            if voice_spec.startswith("km-KH-PisethNeural"):
+                return b""
+            return audio
+
+        async def no_sleep(_seconds: float) -> None:
+            return None
+
+        with patch.object(EdgeTTSService, "_fetch", side_effect=fake_fetch), patch(
+            "services.tts_service.asyncio.sleep", side_effect=no_sleep
+        ):
+            result = EdgeTTSService().synthesize("ឃើញមានត្រីមួយក្បាល", "km-KH-PisethNeural|+10Hz|+3%")
+
+        self.assertEqual(result, audio)
+        self.assertTrue(any(v == "km-KH-PisethNeural|+10Hz|+3%" for _, v in seen))
+        self.assertTrue(any(v == "km-KH-PisethNeural" for _, v in seen))
+        self.assertEqual(seen[-1][1], "km-KH-SreymomNeural")

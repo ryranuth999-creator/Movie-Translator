@@ -2,12 +2,16 @@ import asyncio
 import base64
 from collections.abc import Callable, Sequence
 import io
+import logging
 import wave
 from random import uniform
 from threading import Event
 from time import sleep
 
 from services.gemini_rate import QuotaExhausted, RequestPacer, daily_quota, retry_after
+
+
+logger = logging.getLogger(__name__)
 
 
 class TTSError(RuntimeError):
@@ -77,6 +81,42 @@ def parse_edge_voice_spec(voice_spec: str) -> tuple[str, str, str]:
     return base, pitch, rate
 
 
+_EDGE_FETCH_TIMEOUT = 20.0
+_EDGE_PRIMARY_ATTEMPTS = 4
+_EDGE_FALLBACK_ATTEMPTS = 2
+_EDGE_ALT_VOICE = {
+    "km-KH-SreymomNeural": "km-KH-PisethNeural",
+    "km-KH-PisethNeural": "km-KH-SreymomNeural",
+}
+
+
+def _edge_voice_candidates(voice_spec: str) -> list[str]:
+    """Build ordered Edge TTS voice specs: requested -> neutral base -> alternate Khmer voice."""
+    base, pitch, rate = parse_edge_voice_spec(voice_spec)
+    candidates = [voice_spec]
+    if pitch != "+0Hz" or rate != "+0%":
+        candidates.append(base)
+    alt = _EDGE_ALT_VOICE.get(base)
+    if alt and alt not in candidates:
+        candidates.append(alt)
+    return candidates
+
+
+def _edge_text_variants(cleaned: str) -> list[str]:
+    """Return ordered Khmer text variants for Edge TTS when punctuation or short phrases stall."""
+    variants = [cleaned]
+    plain = "".join(
+        ch for ch in cleaned if ch.isalnum() or ch.isspace() or 0x1780 <= ord(ch) <= 0x17FF
+    ).strip()
+    if plain and plain not in variants:
+        variants.append(plain)
+    if plain and not plain.endswith(("។", "?", "!")):
+        terminated = f"{plain}។"
+        if terminated not in variants:
+            variants.append(terminated)
+    return variants
+
+
 class EdgeTTSService:
     """Fast, free native Khmer neural TTS via Microsoft Edge Neural Voices."""
 
@@ -130,27 +170,43 @@ class EdgeTTSService:
                 if on_item is not None:
                     on_item(index, b"")
                 return
-            plain = "".join(ch for ch in cleaned if ch.isalnum() or ch.isspace() or 0x1780 <= ord(ch) <= 0x17FF).strip()
-            text_variants = [cleaned] if (not plain or plain == cleaned) else [cleaned, plain]
+
+            text_variants = _edge_text_variants(cleaned)
+            voice_candidates = _edge_voice_candidates(item_voice)
 
             async with semaphore:
                 last_error: Exception | None = None
-                for candidate_text in text_variants:
-                    for attempt in range(_MAX_ATTEMPTS):
-                        try:
-                            audio = await self._fetch(edge_tts_module, candidate_text, item_voice)
-                            if not audio:
-                                raise NoAudioReceived("Empty audio")
-                        except Exception as exc:
-                            last_error = exc
-                            if attempt < _MAX_ATTEMPTS - 1:
-                                await asyncio.sleep(0.5 * 2**attempt + uniform(0, 0.25))
-                            continue
-                        results[index] = audio
-                        if on_item is not None:
-                            on_item(index, audio)
-                        return
-                raise TTSError("Edge TTS could not synthesize this segment with its assigned voice.") from last_error
+                for v_idx, candidate_voice in enumerate(voice_candidates):
+                    attempts = _EDGE_PRIMARY_ATTEMPTS if v_idx == 0 else _EDGE_FALLBACK_ATTEMPTS
+                    variants_for_voice = text_variants if v_idx == 0 else text_variants[:2]
+                    for candidate_text in variants_for_voice:
+                        for attempt in range(attempts):
+                            try:
+                                audio = await asyncio.wait_for(
+                                    self._fetch(edge_tts_module, candidate_text, candidate_voice),
+                                    timeout=_EDGE_FETCH_TIMEOUT,
+                                )
+                                if not audio:
+                                    raise NoAudioReceived("Empty audio")
+                            except Exception as exc:
+                                last_error = exc
+                                if attempt < attempts - 1:
+                                    await asyncio.sleep(0.6 * (2**attempt) + uniform(0.05, 0.35))
+                                continue
+                            results[index] = audio
+                            if on_item is not None:
+                                on_item(index, audio)
+                            return
+                logger.warning(
+                    "Edge TTS failed for segment %s (%s): %s",
+                    index + 1,
+                    item_voice,
+                    type(last_error).__name__ if last_error else "unknown",
+                )
+                raise TTSError(
+                    "Edge TTS could not synthesize this segment after retries. "
+                    "Click 'Retry failed segments' or check your internet connection."
+                ) from last_error
 
         async with asyncio.TaskGroup() as group:
             for index, text, item_voice in items:

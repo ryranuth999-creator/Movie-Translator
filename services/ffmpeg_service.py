@@ -94,6 +94,21 @@ def extract_wav(
         raise FFmpegError("FFmpeg could not read or write the WAV file.") from exc
 
 
+def _atempo_chain(tempo: float) -> list[str]:
+    """Build chained FFmpeg atempo filters (each within [0.5, 2.0]) for any speed factor in [0.5, 4.0]."""
+    remaining = max(0.5, min(4.0, float(tempo)))
+    filters: list[str] = []
+    while remaining > 2.0:
+        filters.append("atempo=2.0000")
+        remaining /= 2.0
+    while remaining < 0.5:
+        filters.append("atempo=0.5000")
+        remaining /= 0.5
+    if abs(remaining - 1.0) > 0.005:
+        filters.append(f"atempo={remaining:.4f}")
+    return filters
+
+
 def normalize_audio_wav(
     source: Path,
     target: Path,
@@ -105,10 +120,7 @@ def normalize_audio_wav(
 ) -> None:
     """Convert an audio file to mono 16-bit PCM WAV, optionally adjusting playback speed."""
     executable = resolve_ffmpeg(binary)
-    filters = []
-    clamped = max(0.5, min(2.0, float(tempo)))
-    if abs(clamped - 1.0) > 0.01:
-        filters.append(f"atempo={clamped:.4f}")
+    filters = _atempo_chain(tempo)
     filters.append(f"aresample={sample_rate}")
     try:
         with NamedTemporaryFile(dir=target.parent, suffix=".wav", delete=False) as handle:
@@ -353,7 +365,7 @@ def mux_dubbed_video(
             "-filter_complex",
             (
                 f"[1:a:0]{dub_chain},asplit=2[dub_out][dub_sc];"
-                f"[0:a:0]volume={original_volume:.3f},apad[orig];"
+                f"[0:a:0]asetpts=PTS-STARTPTS,volume={original_volume:.3f},apad[orig];"
                 "[orig][dub_sc]sidechaincompress=threshold=0.02:ratio=8:attack=15:release=300:makeup=1[ducked];"
                 "[dub_out][ducked]amix=inputs=2:duration=first:normalize=0,"
                 "alimiter=limit=0.95:attack=5:release=60:level=false:latency=true[aout]"

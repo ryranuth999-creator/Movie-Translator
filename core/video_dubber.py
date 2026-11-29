@@ -1,4 +1,3 @@
-from bisect import bisect_left
 from collections.abc import Callable, Sequence
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from hashlib import sha256
@@ -42,7 +41,8 @@ _MALE_CHARACTER_PROFILES = (
     "km-KH-PisethNeural|+10Hz|+3%",
 )
 _MIN_CLUSTER_PITCH_GAP_HZ = 22.0
-_MAX_TEMPO = 1.25
+_MAX_TEMPO = 2.5
+_MAX_HARD_TEMPO = 4.0
 _GEMINI_AUTO_VOICES = dict(zip(
     (*_FEMALE_CHARACTER_PROFILES, *_MALE_CHARACTER_PROFILES),
     ("Kore", "Aoede", "Leda", "Charon", "Puck", "Orus"),
@@ -52,9 +52,7 @@ _MAX_CUE_PEAK = 0.88
 _MERGE_GAP_MS = 50
 _MAX_GROUP_MS = 4_000
 _MAX_GROUP_CHARS = 120
-_SPILLOVER_MS = 220
-_CUE_GUARD_GAP_MS = 35
-_MAX_NUDGE_MS = 220
+_CHARACTER_GAP_MS = 15
 
 
 def _decode_video_audio(video_path: Path, sample_rate: int = _ANALYSIS_SAMPLE_RATE) -> np.ndarray:
@@ -205,7 +203,7 @@ def _assign_character_voices(
     if any(number < 1 or number > len(subtitles) or voice not in KHMER_VOICES
            or voice in _AUTO_VOICE_MODES for number, voice in overrides.items()):
         raise ValueError('Voice overrides require an existing cue number and a named voice.')
-    indexed = sorted(enumerate(subtitles, 1), key=lambda item: item[1].start_ms)
+    indexed = sorted(enumerate(subtitles, 1), key=lambda item: (item[1].start_ms, item[1].end_ms, item[0]))
     if requested_voice not in _AUTO_VOICE_MODES or len(overrides) == len(subtitles):
         return [(cue, overrides.get(number, requested_voice)) for number, cue in indexed]
     ordered = [cue for _, cue in indexed]
@@ -527,12 +525,14 @@ def _render_voice_track(
     ffmpeg_binary: str | None,
     stop: Event,
 ) -> list[str]:
+    """Place every Khmer cue strictly within its original [start_ms, end_ms] slot with zero overlap."""
     timeline = np.zeros(max(1, ceil(duration * _DUB_SAMPLE_RATE)), dtype=np.float32)
-    warnings = []
-    samples_per_ms = _DUB_SAMPLE_RATE / 1000
-    nudge = round(_MAX_NUDGE_MS * samples_per_ms)
-    starts = [cue.start_ms for cue, _ in voiced]
-    cursor_end = previous_source_end = rendered = 0
+    warnings: list[str] = []
+    samples_per_ms = _DUB_SAMPLE_RATE / 1000.0
+    char_gap = round(_CHARACTER_GAP_MS * samples_per_ms)
+    cursor_end = 0
+    rendered = 0
+
     for index, (cue, _) in enumerate(voiced):
         _check_stop(stop)
         description = f'Segment {index + 1} at {cue.start_ms / 1000:.2f}s'
@@ -542,34 +542,54 @@ def _render_voice_track(
         if not audio:
             warnings.append(f'{description} had no speakable text.')
             continue
-        next_start = voiced[index + 1][0].start_ms if index + 1 < len(voiced) else ceil(duration * 1000)
-        source_overlap = next_start < cue.end_ms
-        natural_start = round(cue.start_ms * samples_per_ms)
-        overlaps_previous = cue.start_ms < previous_source_end
-        start = natural_start if overlaps_previous else max(natural_start, cursor_end)
-        next_separate = bisect_left(starts, cue.end_ms, lo=index + 1)
-        hard_end = len(timeline)
-        if next_separate < len(starts):
-            # Allow the next separate cue a small delay near its own timestamp.
-            hard_end = min(hard_end, round(starts[next_separate] * samples_per_ms) + nudge)
-        preferred_end_ms = min(cue.end_ms + _SPILLOVER_MS, hard_end / samples_per_ms)
-        if not source_overlap:
-            preferred_end_ms = min(preferred_end_ms, next_start - _CUE_GUARD_GAP_MS)
-        available_ms = max(100, preferred_end_ms - start / samples_per_ms)
-        samples = _load_cue_samples(audio, target.parent / f'cue_{index}', available_ms=available_ms, ffmpeg_binary=ffmpeg_binary)
-        if start + len(samples) > len(timeline) and not overlaps_previous:
-            # Borrow a small amount of preceding silence near the end of the movie.
-            start = max(cursor_end, natural_start - nudge, min(start, len(timeline) - len(samples)))
-        end = start + len(samples)
-        if end > hard_end or start - natural_start > nudge or end > len(timeline):
-            warnings.append(f'{description} could not fit at up to {_MAX_TEMPO:.2f}× speed and was left out. Shorten the cue or adjust its timing.')
+
+        natural_start = max(0, min(len(timeline), round(cue.start_ms * samples_per_ms)))
+        natural_end = max(natural_start, min(len(timeline), round(cue.end_ms * samples_per_ms)))
+
+        # Never speak before the original character starts, and never overlap the previous cue.
+        start = max(natural_start, cursor_end)
+
+        # Never speak after the original character finishes, and never overlap the next cue.
+        slot_end = natural_end
+        has_next = index + 1 < len(voiced)
+        if has_next:
+            next_start = max(0, min(len(timeline), round(voiced[index + 1][0].start_ms * samples_per_ms)))
+            if next_start > start:
+                slot_end = min(slot_end, next_start)
+            elif next_start == start and natural_end > start:
+                slot_end = max(start + 1, start + (natural_end - start) // 2)
+        slot_end = min(slot_end, len(timeline))
+
+        # Leave a brief clean separation before the next character starts when space allows.
+        if has_next and slot_end - start > round(0.08 * _DUB_SAMPLE_RATE):
+            next_start = max(0, min(len(timeline), round(voiced[index + 1][0].start_ms * samples_per_ms)))
+            if slot_end == next_start:
+                slot_end = max(start + 1, slot_end - min(char_gap, (slot_end - start) // 8))
+
+        slot_samples = slot_end - start
+        if slot_samples <= 0:
+            warnings.append(f'{description} had zero remaining duration inside its original timestamp window.')
             continue
-        if start != natural_start or len(samples) > round(available_ms * samples_per_ms):
-            warnings.append(f'{description} used nearby time to fit the full dialogue.')
-        timeline[start:end] += _apply_edge_fades(_normalize_cue_loudness(samples), _DUB_SAMPLE_RATE)
-        cursor_end = max(cursor_end, end)
-        previous_source_end = max(previous_source_end, cue.end_ms)
+
+        samples, tempo_used = _load_cue_samples(
+            audio,
+            target.parent / f'cue_{index}',
+            slot_samples=slot_samples,
+            ffmpeg_binary=ffmpeg_binary,
+        )
+        if not len(samples):
+            continue
+
+        if tempo_used > 1.35:
+            warnings.append(
+                f'{description} was sped up ({tempo_used:.2f}×) to finish strictly before {cue.end_ms / 1000:.2f}s.'
+            )
+
+        end = start + len(samples)
+        timeline[start:end] = _apply_edge_fades(_normalize_cue_loudness(samples), _DUB_SAMPLE_RATE)
+        cursor_end = end
         rendered += 1
+
     if not rendered:
         raise TTSError('No Khmer speech fits the movie. ' + (warnings[0] if warnings else 'Check the subtitle text and timing.'))
     with wave.open(str(target), 'wb') as wav:
@@ -610,15 +630,16 @@ def _decode_in_memory(audio_bytes: bytes) -> np.ndarray:
 
 
 def _trim_silence(samples: np.ndarray, sample_rate: int = _DUB_SAMPLE_RATE, threshold: float = 0.008) -> np.ndarray:
-    """Trim leading and trailing TTS silence so voice starts right on the subtitle timestamp."""
+    """Trim leading and trailing TTS silence so voice starts immediately on the subtitle timestamp."""
     if not len(samples):
         return samples
     active = np.flatnonzero(np.abs(samples) >= threshold)
     if not len(active):
         return samples
-    pad = int(sample_rate * 0.02)  # 20 ms natural breathing pad
-    start = max(0, int(active[0]) - pad)
-    end = min(len(samples), int(active[-1]) + 1 + pad)
+    lead_pad = int(sample_rate * 0.005)  # 5 ms crisp onset pad
+    tail_pad = int(sample_rate * 0.010)  # 10 ms natural release pad
+    start = max(0, int(active[0]) - lead_pad)
+    end = min(len(samples), int(active[-1]) + 1 + tail_pad)
     return samples[start:end]
 
 
@@ -659,19 +680,33 @@ def _apply_edge_fades(samples: np.ndarray, sample_rate: int = _DUB_SAMPLE_RATE) 
     return out
 
 
+def _fit_exact_length(samples: np.ndarray, max_samples: int) -> np.ndarray:
+    """Guarantee samples fit strictly within max_samples without dropping the final syllable."""
+    if len(samples) <= max_samples or max_samples <= 0:
+        return samples[: max(0, max_samples)]
+    if max_samples == 1:
+        return samples[:1]
+    src_positions = np.linspace(0.0, len(samples) - 1, num=max_samples, dtype=np.float64)
+    return np.interp(src_positions, np.arange(len(samples), dtype=np.float64), samples).astype(np.float32)
+
+
 def _load_cue_samples(
     audio_bytes: bytes,
     scratch_prefix: Path,
     *,
-    available_ms: float,
+    slot_samples: int,
     ffmpeg_binary: str | None,
-) -> np.ndarray:
+) -> tuple[np.ndarray, float]:
+    """Decode, trim, and pitch-preserving time-fit TTS audio strictly inside slot_samples."""
     samples = _trim_silence(_decode_in_memory(audio_bytes), _DUB_SAMPLE_RATE)
-    duration_ms = (len(samples) / _DUB_SAMPLE_RATE) * 1000.0
-    if duration_ms <= available_ms * 1.05 or not len(samples):
-        return samples
+    if not len(samples) or slot_samples <= 0:
+        return samples[:0], 1.0
+    if len(samples) <= slot_samples:
+        return samples, 1.0
 
-    tempo = min(_MAX_TEMPO, duration_ms / available_ms)
+    # Slight 2% safety factor compensates for WSOLA frame rounding so output fits cleanly without clipping.
+    raw_tempo = len(samples) / slot_samples
+    tempo = min(_MAX_HARD_TEMPO, raw_tempo * 1.02)
     trimmed_wav = scratch_prefix.with_suffix(".trim.wav")
     normalized_path = scratch_prefix.with_suffix(".norm.wav")
     pcm = np.clip(samples * 32767.0, -32768, 32767).astype("<i2")
@@ -690,4 +725,7 @@ def _load_cue_samples(
     )
     with wave.open(str(normalized_path), "rb") as wav:
         out_pcm = wav.readframes(wav.getnframes())
-    return _trim_silence(np.frombuffer(out_pcm, dtype="<i2").astype(np.float32) / 32768.0, _DUB_SAMPLE_RATE)
+    fitted = _trim_silence(np.frombuffer(out_pcm, dtype="<i2").astype(np.float32) / 32768.0, _DUB_SAMPLE_RATE)
+    if len(fitted) > slot_samples:
+        fitted = _fit_exact_length(fitted, slot_samples)
+    return fitted, raw_tempo
