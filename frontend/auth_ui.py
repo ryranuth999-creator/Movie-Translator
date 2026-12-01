@@ -41,6 +41,7 @@ def render_auth_gate() -> bool:
 
     store = _user_store()
     settings = load_settings()
+    telegram_enabled = bool(settings.telegram_bot_token and settings.telegram_chat_id)
 
     _, center, _ = st.columns([1.05, 1.35, 1.05])
     with center:
@@ -48,8 +49,12 @@ def render_auth_gate() -> bool:
             '<div class="auth-hero">'
             f'<div class="auth-brand-icon">{icon("movie")}</div>'
             '<h1>Khmer Movie Translator</h1>'
-            '<p>Sign in to open the AI subtitle &amp; voiceover studio, or register for Telegram admin approval.</p>'
-            '</div>'
+            + (
+                '<p>Sign in to open the AI subtitle &amp; voiceover studio, or register for Telegram admin approval.</p>'
+                if telegram_enabled
+                else '<p>Register a local account to test the subtitle &amp; voiceover studio.</p>'
+            )
+            + '</div>'
         )
 
         with st.container(border=True, key="auth_card"):
@@ -93,7 +98,9 @@ def render_auth_gate() -> bool:
                     password = st.text_input("Password", type="password", placeholder="At least 6 characters")
                     confirm_password = st.text_input("Confirm password", type="password", placeholder="Repeat password")
                     submitted = st.form_submit_button(
-                        "Create account & request Telegram confirmation",
+                        "Create account & request Telegram confirmation"
+                        if telegram_enabled
+                        else "Create account & sign in",
                         type="primary",
                         icon=":material/person_add:",
                         width="stretch",
@@ -104,19 +111,29 @@ def render_auth_gate() -> bool:
                         st.error("Passwords do not match.")
                     else:
                         try:
-                            new_user = store.register(username, full_name, password, status="pending")
-                            try:
-                                message_id = send_registration_request(
-                                    new_user,
-                                    settings.telegram_bot_token,
-                                    settings.telegram_chat_id,
-                                )
-                                if message_id:
-                                    store.set_telegram_message_id(new_user.id, message_id)
-                            except TelegramAuthError as exc:
-                                store.delete_user(new_user.id)
-                                st.error(str(exc))
+                            new_user = store.register(
+                                username,
+                                full_name,
+                                password,
+                                status="pending" if telegram_enabled else "approved",
+                            )
+                            if telegram_enabled:
+                                try:
+                                    message_id = send_registration_request(
+                                        new_user,
+                                        settings.telegram_bot_token,
+                                        settings.telegram_chat_id,
+                                    )
+                                    if message_id:
+                                        store.set_telegram_message_id(new_user.id, message_id)
+                                except TelegramAuthError as exc:
+                                    store.delete_user(new_user.id)
+                                    st.error(str(exc))
+                                    return False
                             else:
+                                _set_signed_in(new_user)
+                                st.rerun()
+                            if telegram_enabled:
                                 st.session_state["pending_registration_username"] = new_user.username
                                 st.rerun()
                         except ValueError as exc:

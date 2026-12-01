@@ -27,6 +27,7 @@ from frontend.components import (
     lazy_file_bytes,
     open_editor,
     parse_dub_voices,
+    remove_dubbed_video_section,
     render_video_player,
     reset_movie,
     saved_dub_controls,
@@ -40,6 +41,8 @@ from frontend.components import (
     workspace,
 )
 from frontend.demo import SAMPLE_VIDEO, DemoJob
+from frontend.thumbnail_ui import render_thumbnail_editor, show_thumbnail_fullscreen
+from frontend.reel_export_ui import render_reel_export
 from services.ffmpeg_service import FFmpegError
 from services.tts_service import TTSError, is_edge_voice
 
@@ -180,7 +183,7 @@ with bin_col:
     with st.container(border=True, key="nle_media_bin"):
         tool_tab = st.segmented_control(
             "Workspace",
-            ["Media", "AI Translation", "Audio Dub", "Crop", "Duration"],
+            ["Media", "AI Translation", "Audio Dub", "Crop", "Duration", "Thumbnail", "Reel Studio"],
             default="Media",
             label_visibility="collapsed",
             key="nle_tool_tab",
@@ -197,6 +200,7 @@ with bin_col:
         background_volume = dub_options.get("background_volume", 0.18)
         voice_volume = dub_options.get("voice_volume", 1.0)
         overrides_text = dub_options.get("overrides", "")
+        swap_auto_gender = dub_options.get("swap_auto_gender", False)
         active_result_crop = dub_options.get("crop")
 
         if tool_tab == "Media":
@@ -286,7 +290,13 @@ with bin_col:
             background_volume, voice_volume = dub_mix_controls(
                 f"nle_{safe_id}", keep_background, dub_running, background_volume, voice_volume,
             )
-            overrides_text = dub_voice_controls(f"nle_{safe_id}", selected_voice, dub_running, overrides_text)
+            overrides_text, swap_auto_gender = dub_voice_controls(
+                f"nle_{safe_id}",
+                selected_voice,
+                dub_running,
+                overrides_text,
+                st.session_state.get(options_key, {}).get("swap_auto_gender", False),
+            )
             use_result_crop = st.toggle(
                 "Crop result video on export",
                 value=bool(active_result_crop),
@@ -302,6 +312,7 @@ with bin_col:
             st.session_state[options_key] = {
                 "voice": selected_voice, "keep_background": keep_background, "background_volume": background_volume,
                 "voice_volume": voice_volume, "overrides": overrides_text, "crop": active_result_crop,
+                "swap_auto_gender": swap_auto_gender,
             }
             if dub_running:
                 _live_dub_progress(dub_job_key)
@@ -309,7 +320,7 @@ with bin_col:
                 dub_progress(dub_job_key, dub_job, settings)
 
         elif tool_tab == "Crop":
-            st.html('<div class="studio-section-title">Crop Video Frame</div>')
+            st.html('<div class="studio-section-title">Crop Video Frame · Aspect ratio</div>')
             crop_target_choice = st.segmented_control(
                 "Target",
                 ["Uploaded video", "Dubbed result"] if dub_output_path.is_file() else ["Uploaded video"],
@@ -364,6 +375,15 @@ with bin_col:
                 if trimmed_res is not None:
                     st.success("Dubbed video duration updated.")
                     st.rerun()
+                st.divider()
+                removed_section = remove_dubbed_video_section(
+                    dub_output_path,
+                    settings,
+                    key_prefix=f"nle_dub_remove_{safe_id}",
+                    disabled=dub_running,
+                )
+                if removed_section:
+                    st.rerun()
             elif active_media is not None:
                 trim_target = saved_video_path if (video is None and saved_video_path is not None) else None
                 trimmed_res = video_trimmer(
@@ -381,32 +401,91 @@ with bin_col:
             else:
                 st.info("Import a movie in the Media tab first.")
 
-with player_col:
-    with st.container(border=True, key="nle_player_monitor"):
-        p_head, p_switch = st.columns([1.4, 1.6], vertical_alignment="center")
-        p_head.html('<div class="studio-section-title">Player</div>')
-        player_choices = ["Khmer-Dubbed MP4", "Original Video"] if dub_output_path.is_file() else ["Original Video"]
-        player_mode = p_switch.segmented_control(
-            "Monitor",
-            player_choices,
-            default=player_choices[0],
-            label_visibility="collapsed",
-            key=f"nle_player_mode_{safe_id}",
-        )
-
-        orig_dur = _get_video_duration_seconds(active_media) if active_media is not None else None
-        if player_mode == "Khmer-Dubbed MP4" and dub_output_path.is_file():
-            render_video_player(dub_output_path)
-            dub_dur = _get_video_duration_seconds(dub_output_path)
-            st.caption(f"Khmer-dubbed output · {_format_mmss(dub_dur) if dub_dur else 'Ready'}")
-        elif active_media is not None:
-            render_video_player(active_media)
-            st.caption(f"{project_name} · {_format_mmss(orig_dur) if orig_dur else ''}")
-        else:
-            st.html(
-                f'<div class="preview-empty">{icon("play_circle")}'
-                '<strong>Import a movie to preview</strong><span>MP4, MKV, MOV, WebM</span></div>'
+        elif tool_tab == "Thumbnail":
+            st.html('<div class="studio-section-title">Thumbnail · Cover design and export</div>')
+            _, thumbnail_source_video = stage_video_for_playback(active_media)
+            thumbnail_preview_path, thumbnail_design = render_thumbnail_editor(
+                safe_id,
+                project_name,
+                thumbnail_source_video,
+                dub_output_path if dub_output_path.is_file() else None,
+                saved.project.subtitles if saved is not None else (),
+                settings,
             )
+
+        elif tool_tab == "Reel Studio":
+            st.html('<div class="studio-section-title">Reel Studio · Prepare a full-screen social video</div>')
+            reel_sources = {}
+            _, reel_original_path = stage_video_for_playback(active_media)
+            if reel_original_path is not None and reel_original_path.is_file():
+                reel_sources["Original video"] = reel_original_path
+            if dub_output_path.is_file():
+                reel_sources["Khmer-dubbed video"] = dub_output_path
+            reel_studio_result = render_reel_export(safe_id, project_name, reel_sources, settings)
+
+orig_dur = _get_video_duration_seconds(active_media) if active_media is not None else None
+
+with player_col:
+    preview_container_key = "nle_thumbnail_preview_panel" if tool_tab == "Thumbnail" else "nle_player_monitor"
+    with st.container(border=True, key=preview_container_key):
+        p_head, p_switch = st.columns([1.4, 1.6], vertical_alignment="center")
+        if tool_tab == "Reel Studio":
+            p_head.html('<div class="studio-section-title">Reel preview</div>')
+            if reel_studio_result.get("output") is not None:
+                render_video_player(reel_studio_result["output"])
+                st.caption(f"Rendered output · {reel_studio_result.get('ratio')}")
+            elif reel_studio_result.get("preview") is not None:
+                st.image(str(reel_studio_result["preview"]), use_container_width=True)
+                st.caption(f"Framing preview · {reel_studio_result.get('ratio')}")
+            else:
+                st.info("Choose a video, select its screen shape, then click Preview frame.")
+        elif tool_tab == "Thumbnail":
+            p_head.html('<div class="studio-section-title">Thumbnail and intro preview</div>')
+            preview_image = thumbnail_design.get("_preview")
+            if preview_image is not None:
+                intro_preview_path = Path(str(thumbnail_design.get("_intro_video_path", "")))
+                has_intro_preview = intro_preview_path.is_file()
+                preview_modes = ["Thumbnail image", "Intro MP4"] if has_intro_preview else ["Thumbnail image"]
+                preview_mode = st.segmented_control(
+                    "Preview",
+                    preview_modes,
+                    default=preview_modes[0],
+                    label_visibility="collapsed",
+                    key=f"thumb_preview_mode_{safe_id}_{'intro' if has_intro_preview else 'image'}",
+                )
+                if preview_mode == "Intro MP4" and has_intro_preview:
+                    render_video_player(intro_preview_path)
+                    st.caption("Intro MP4 preview · includes the silent thumbnail at the beginning")
+                else:
+                    st.image(preview_image, use_container_width=True)
+                    if thumbnail_preview_path is not None and st.button("Preview full screen", key=f"thumb_fullscreen_{safe_id}"):
+                        show_thumbnail_fullscreen(thumbnail_preview_path)
+                    st.caption(f"Thumbnail image · {thumbnail_design.get('width', 1080)} × {thumbnail_design.get('height', 1920)}")
+            else:
+                st.info("Choose an image or capture a video frame to preview the thumbnail.")
+        else:
+            p_head.html('<div class="studio-section-title">Player</div>')
+            player_choices = ["Khmer-Dubbed MP4", "Original Video"] if dub_output_path.is_file() else ["Original Video"]
+            player_mode = p_switch.segmented_control(
+                "Monitor",
+                player_choices,
+                default=player_choices[0],
+                label_visibility="collapsed",
+                key=f"nle_player_mode_{safe_id}",
+            )
+
+            if player_mode == "Khmer-Dubbed MP4" and dub_output_path.is_file():
+                render_video_player(dub_output_path)
+                dub_dur = _get_video_duration_seconds(dub_output_path)
+                st.caption(f"Khmer-dubbed output · {_format_mmss(dub_dur) if dub_dur else 'Ready'}")
+            elif active_media is not None:
+                render_video_player(active_media)
+                st.caption(f"{project_name} · {_format_mmss(orig_dur) if orig_dur else ''}")
+            else:
+                st.html(
+                    f'<div class="preview-empty">{icon("play_circle")}'
+                    '<strong>Import a movie to preview</strong><span>MP4, MKV, MOV, WebM</span></div>'
+                )
 
 # --- Bottom Full-Width Filmora Timeline & Action Toolbar ---
 with st.container(border=True, key="nle_timeline_panel"):
@@ -418,25 +497,31 @@ with st.container(border=True, key="nle_timeline_panel"):
                     worker.retry(active_id, settings)
                     st.rerun()
             elif st.button(
-                "AI Translation",
+                "Re-translate Khmer" if saved is not None else "AI Translation",
                 type="primary" if saved is None else "secondary",
                 icon=":material/translate:",
                 width="stretch",
-                disabled=video is None or not settings.gemini_api_key or running or saved is not None,
+                disabled=(
+                    (video is None and saved is None) or not settings.gemini_api_key or running or dub_running
+                    or (saved is not None and not all(cue.source_text.strip() for cue in saved.project.subtitles))
+                ),
             ):
-                limit = st.get_option("server.maxUploadSize") * 1024**2
-                if cropped_upload is not None:
-                    cropped_name = f"{Path(video.name).stem}.mp4"
-                    with cropped_upload.open("rb") as handle:
+                if saved is not None:
+                    worker.retranslate(active_id, settings)
+                else:
+                    limit = st.get_option("server.maxUploadSize") * 1024**2
+                    if cropped_upload is not None:
+                        cropped_name = f"{Path(video.name).stem}.mp4"
+                        with cropped_upload.open("rb") as handle:
+                            st.session_state["active_translation_id"] = worker.start(
+                                handle, cropped_name, cropped_upload.stat().st_size, settings,
+                                source_language=selected_language, max_bytes=limit,
+                            )
+                    else:
                         st.session_state["active_translation_id"] = worker.start(
-                            handle, cropped_name, cropped_upload.stat().st_size, settings,
+                            video, video.name, video.size, settings,
                             source_language=selected_language, max_bytes=limit,
                         )
-                else:
-                    st.session_state["active_translation_id"] = worker.start(
-                        video, video.name, video.size, settings,
-                        source_language=selected_language, max_bytes=limit,
-                    )
                 st.rerun()
         except ValueError as exc:
             st.error(str(exc))
@@ -469,6 +554,7 @@ with st.container(border=True, key="nle_timeline_panel"):
                     voice_volume=voice_volume,
                     crop=active_result_crop,
                     voice_overrides=parse_dub_voices(overrides_text, len(saved.project.subtitles)),
+                    swap_auto_gender=swap_auto_gender,
                 )
                 st.rerun()
             except (TTSError, FFmpegError, ValueError) as exc:

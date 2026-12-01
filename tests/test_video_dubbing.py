@@ -12,6 +12,8 @@ from unittest.mock import patch
 
 import numpy as np
 import httpx
+import av
+from PIL import Image
 from google import genai
 from google.genai.errors import ClientError, ServerError
 
@@ -24,7 +26,10 @@ from services.ffmpeg_service import (
     FFmpegError,
     build_crop_filter,
     crop_video,
+    export_reel_video,
     is_browser_playable_video,
+    remove_video_interval,
+    render_reel_preview,
     resolve_ffmpeg,
     transcode_for_browser,
     trim_video,
@@ -401,6 +406,23 @@ class VideoDubbingTests(TestCase):
                 sorted([("សួស្តីបងស្រី", "km-KH-PisethNeural"), ("សួស្តីប្អូនប្រុស", "km-KH-SreymomNeural")]),
             )
 
+            swapped = []
+            dub_video(
+                dual_mp4,
+                dual_mp4.name,
+                cues,
+                Path(directory) / "auto_swapped.mp4",
+                Settings(),
+                voice="auto",
+                swap_auto_gender=True,
+                voice_overrides={1: "km-KH-PisethNeural"},
+                synthesize=lambda text, voice: (swapped.append((text, voice)), make_sine_wav(0.4))[1],
+            )
+            self.assertEqual(
+                sorted(swapped),
+                sorted([("សួស្តីបងស្រី", "km-KH-PisethNeural"), ("សួស្តីប្អូនប្រុស", "km-KH-PisethNeural")]),
+            )
+
             # Verify 4 distinct characters (2 males + 2 females) get 4 unique consistent Khmer voices
             freqs = (105.0, 150.0, 195.0, 265.0, 105.0, 265.0)
             segs = []
@@ -526,6 +548,43 @@ class VideoDubbingTests(TestCase):
             self.assertGreater(trimmed_duration, 1.2)
             self.assertLess(trimmed_duration, 1.8)
 
+    def test_reel_export_modes_render_mobile_mp4_without_changing_source(self):
+        import av
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            original_size = self.movie.stat().st_size
+            for mode in ("cover", "contain", "blur"):
+                target = root / f"reel-{mode}.mp4"
+                export_reel_video(
+                    self.movie, target, width=108, height=192, fit_mode=mode,
+                    crop=(0, 0, 8, 8), background_color="#102030",
+                )
+                with av.open(str(target)) as container:
+                    video = container.streams.video[0]
+                    self.assertEqual((video.width, video.height), (108, 192))
+                    self.assertEqual(video.codec_context.name, "h264")
+                    self.assertTrue(container.streams.audio)
+                    self.assertEqual(container.streams.audio[0].codec_context.name, "aac")
+            preview = root / "layout-preview.jpg"
+            render_reel_preview(self.movie, preview, width=108, height=192, fit_mode="cover", crop=(0, 0, 8, 8))
+            with Image.open(preview) as frame:
+                self.assertEqual(frame.size, (108, 192))
+            self.assertEqual(self.movie.stat().st_size, original_size)
+
+
+    def test_remove_video_interval_cuts_video_and_audio_and_supports_in_place_edit(self):
+        with TemporaryDirectory() as directory:
+            cut_in_place = Path(directory) / "cut_in_place.mp4"
+            cut_in_place.write_bytes(self.movie.read_bytes())
+            remove_video_interval(cut_in_place, cut_in_place, start_seconds=0.5, end_seconds=1.0)
+            cut_duration = get_video_duration(cut_in_place, "mp4")
+            self.assertGreater(cut_duration, 2.3)
+            self.assertLess(cut_duration, 2.7)
+            with av.open(str(cut_in_place)) as container:
+                self.assertTrue(container.streams.video)
+                self.assertTrue(container.streams.audio)
+
     def test_non_h264_videos_are_detected_and_transcoded_for_browser_playback(self):
         ffmpeg = resolve_ffmpeg()
         self.assertTrue(is_browser_playable_video(self.movie))
@@ -557,14 +616,14 @@ class VideoDubbingTests(TestCase):
             )
             self.assertTrue(is_browser_playable_video(dubbed))
 
-    def test_edge_tts_recovers_with_text_variant_and_voice_fallback(self):
+    def test_edge_tts_profile_fallback_keeps_the_selected_speaker(self):
         seen: list[tuple[str, str]] = []
         audio = make_sine_wav(0.25)
 
         async def fake_fetch(module, text: str, voice_spec: str) -> bytes:
             seen.append((text, voice_spec))
-            # Fail Piseth completely, succeed once fallback reaches Sreymom
-            if voice_spec.startswith("km-KH-PisethNeural"):
+            # The custom profile fails, but its neutral Piseth base voice works.
+            if voice_spec == "km-KH-PisethNeural|+10Hz|+3%":
                 return b""
             return audio
 
@@ -579,4 +638,4 @@ class VideoDubbingTests(TestCase):
         self.assertEqual(result, audio)
         self.assertTrue(any(v == "km-KH-PisethNeural|+10Hz|+3%" for _, v in seen))
         self.assertTrue(any(v == "km-KH-PisethNeural" for _, v in seen))
-        self.assertEqual(seen[-1][1], "km-KH-SreymomNeural")
+        self.assertTrue(all(v.startswith("km-KH-PisethNeural") for _, v in seen))

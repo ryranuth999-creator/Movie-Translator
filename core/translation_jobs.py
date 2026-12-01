@@ -90,6 +90,28 @@ class TranslationJobs:
             except RuntimeError:
                 self.store.update(identifier, "Failed", job.stage, job.progress, error="The worker is unavailable. Restart the app and retry.")
 
+    def retranslate(self, identifier: str, settings: Settings) -> None:
+        """Queue a fresh Khmer translation from the saved original dialogue, without re-transcribing the movie."""
+        self._require_key(settings)
+        with self._submission_lock:
+            self._require_idle()
+            try:
+                project = load_project(identifier, self.output_dir)
+            except (FileNotFoundError, ValueError, OSError):
+                raise ValueError("Could not load this subtitle project. Reopen it and try again.") from None
+            if not project.subtitles or any(not cue.source_text.strip() for cue in project.subtitles):
+                raise ValueError("This project has no saved original dialogue. Import the movie again to translate it.")
+            source_cues = tuple(
+                replace(cue, text=cue.source_text, source_text=cue.source_text)
+                for cue in project.subtitles
+            )
+            self.store.checkpoint(identifier, transcript=source_cues, translated=())
+            self.store.update(identifier, "Queued", "translate", 0, "Waiting to re-translate the original dialogue")
+            try:
+                self._future = self._executor.submit(self._run, identifier, settings)
+            except RuntimeError:
+                self.store.update(identifier, "Failed", "translate", 0, error="The worker is unavailable. Restart the app and retry.")
+
     @staticmethod
     def _require_key(settings: Settings) -> None:
         if not settings.gemini_api_key:
@@ -145,12 +167,10 @@ class TranslationJobs:
                 )
             report("subtitles", 0, "Saving the timed subtitles and translation history")
             try:
-                load_project(identifier, self.output_dir)
+                project = load_project(identifier, self.output_dir)
             except FileNotFoundError:
-                save_project(
-                    replace(job.project, subtitles=completed, source_language=resolved_language),
-                    self.output_dir,
-                )
+                project = job.project
+            save_project(replace(project, subtitles=completed, source_language=resolved_language), self.output_dir)
             self.store.complete(identifier)
         except (FFmpegError, WhisperError, GeminiError, ValueError) as exc:
             self._fail(identifier, str(exc))

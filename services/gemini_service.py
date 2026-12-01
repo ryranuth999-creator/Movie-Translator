@@ -27,8 +27,12 @@ _KHMER_REPAIR_INSTRUCTION = (
     "Translate from the original dialogue for each cue. The previous_translations field contains "
     "rejected model output and is provided only to show what needs correction. Replace foreign-script "
     "words or fragments with natural Khmer. Render names, initials and acronyms phonetically in Khmer "
-    "when they should be spoken. Keep at least one Khmer letter for each spoken line, including short "
-    "or incomplete utterances. Preserve the meaning, and keep the same cue IDs."
+    "when they should be spoken. Use scene context to preserve who did what, relationships, honorifics, "
+    "negation, and idiomatic meaning. Correct a likely speech-recognition homophone only when the context "
+    "strongly supports it; do not invent details. Preserve every amount, decimal, currency, and magnitude exactly; "
+    "interpret Chinese 元/块, 角/毛, 分, 万, and 亿 correctly, and never convert or round money. "
+    "Write amounts clearly for spoken Khmer. Keep at least one Khmer letter for each spoken line, "
+    "including short or incomplete utterances. Preserve the meaning, and keep the same cue IDs."
 )
 
 _TEMPORARY_SERVER_ERRORS = {500, 502, 503, 504}
@@ -104,7 +108,7 @@ class GeminiService:
                         contents=contents,
                         config={
                             "system_instruction": instruction,
-                            "temperature": 0.2,
+                            "temperature": 0.1,
                             "response_mime_type": "application/json",
                             "response_json_schema": _RESPONSE_SCHEMA,
                         },

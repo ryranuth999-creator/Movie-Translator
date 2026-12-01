@@ -32,15 +32,17 @@ if notice := st.session_state.pop("history_notice", None):
     st.success(notice)
 
 with st.container(key="history_filters"):
-    search_column, filter_column = st.columns([2, 1])
+    search_column, filter_column, sort_column = st.columns([2, 1, 1])
     search = search_column.text_input("Search movies", placeholder="Search by movie name")
     status = filter_column.selectbox("Status", ("All statuses", "Completed", "In progress", "Failed"))
+    sort_order = sort_column.selectbox("Sort", ("Newest first", "Oldest first"))
 
 jobs = [
     job for job in history_jobs()
     if search.strip().casefold() in job.project.name.casefold()
     and (status == "All statuses" or job.status == status or (status == "In progress" and job.status in ACTIVE))
 ]
+jobs.sort(key=lambda job: job.project.created_at, reverse=sort_order == "Newest first")
 if not jobs:
     st.info("No translations match these filters.")
     st.page_link(TRANSLATOR, label="Translate a movie", icon=":material/movie:")

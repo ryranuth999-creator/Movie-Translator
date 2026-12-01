@@ -16,7 +16,7 @@ from utils.atomic_file import write_atomic
 
 
 _BATCH_SIZE = 16
-_CONTEXT_CUES = 5
+_CONTEXT_CUES = 12
 _MAX_INCOMPLETE_RETRIES = 2
 
 

@@ -42,7 +42,9 @@ _MALE_CHARACTER_PROFILES = (
 )
 _MIN_CLUSTER_PITCH_GAP_HZ = 22.0
 _MAX_TEMPO = 2.5
-_MAX_HARD_TEMPO = 4.0
+# Keep time fitting gentle. Aggressive atempo makes Khmer dialogue difficult to
+# follow, especially when a translated line is longer than its source subtitle.
+_MAX_HARD_TEMPO = 1.30
 _GEMINI_AUTO_VOICES = dict(zip(
     (*_FEMALE_CHARACTER_PROFILES, *_MALE_CHARACTER_PROFILES),
     ("Kore", "Aoede", "Leda", "Charon", "Puck", "Orus"),
@@ -197,6 +199,7 @@ def _cluster_gender_speakers(
 def _assign_character_voices(
     subtitles: Sequence[Subtitle], video_path: Path, requested_voice: str,
     overrides: dict[int, str] | None = None,
+    swap_auto_gender: bool = False,
 ) -> list[tuple[Subtitle, str]]:
     """Match recurring pitch profiles and prioritize explicit cue voice assignments."""
     overrides = overrides or {}
@@ -250,8 +253,22 @@ def _assign_character_voices(
                     chosen = prev_voice
         smoothed.append((cue, chosen))
     default_voices = _GEMINI_AUTO_VOICES if requested_voice == 'gemini-auto' else {}
-    return [(cue, overrides.get(number, default_voices.get(voice, voice)))
-            for (number, _), (cue, voice) in zip(indexed, smoothed)]
+    gender_swaps = {
+        **dict(zip(_FEMALE_CHARACTER_PROFILES, _MALE_CHARACTER_PROFILES)),
+        **dict(zip(_MALE_CHARACTER_PROFILES, _FEMALE_CHARACTER_PROFILES)),
+        **dict(zip(("Kore", "Aoede", "Leda"), ("Charon", "Puck", "Orus"))),
+        **dict(zip(("Charon", "Puck", "Orus"), ("Kore", "Aoede", "Leda"))),
+    }
+    result: list[tuple[Subtitle, str]] = []
+    for (number, _), (cue, detected_voice) in zip(indexed, smoothed):
+        if number in overrides:
+            result.append((cue, overrides[number]))
+            continue
+        voice = default_voices.get(detected_voice, detected_voice)
+        if swap_auto_gender and requested_voice in _AUTO_VOICE_MODES:
+            voice = gender_swaps.get(voice, voice)
+        result.append((cue, voice))
+    return result
 
 
 def _group_cues_for_dubbing(voiced_cues: Sequence[tuple[Subtitle, str]]) -> list[tuple[Subtitle, str]]:
@@ -300,6 +317,7 @@ def dub_video(
     voice_volume: float = 1.0,
     crop: tuple[float, float, float, float] | None = None,
     voice_overrides: dict[int, str] | None = None,
+    swap_auto_gender: bool = False,
     max_workers: int | None = None,
     cache_dir: Path | None = None,
     synthesize: Callable[[str, str], bytes] | None = None,
@@ -338,7 +356,9 @@ def dub_video(
             video_path = work_dir / f'source.{suffix}'
             stage_upload(source, video_path, None, None)
         duration = get_video_duration(video_path, suffix, settings.ffmpeg_binary)
-        voiced = _group_cues_for_dubbing(_assign_character_voices(subtitles, video_path, voice, voice_overrides))
+        voiced = _group_cues_for_dubbing(
+            _assign_character_voices(subtitles, video_path, voice, voice_overrides, swap_auto_gender)
+        )
         _check_stop(stop)
         edge = EdgeTTSService()
         gemini = None
@@ -404,7 +424,9 @@ def _generate_segments(
     groups: dict[str, list[int]] = {}
     keys = []
     for index, (cue, voice) in enumerate(voiced):
-        provider = 'edge-tts:v2' if is_edge_voice(voice) else f'gemini:{settings.gemini_tts_model}:{TTS_STYLE}:wav24k:v1'
+        # v3 avoids reusing older Edge entries that could contain the opposite
+        # Khmer voice from the former cross-gender fallback behavior.
+        provider = 'edge-tts:v3' if is_edge_voice(voice) else f'gemini:{settings.gemini_tts_model}:{TTS_STYLE}:wav24k:v1'
         digest = sha256(f'{provider}\0{voice}\0{cue.text}'.encode()).hexdigest()
         keys.append(digest)
         groups.setdefault(digest, []).append(index)
@@ -549,13 +571,15 @@ def _render_voice_track(
         # Never speak before the original character starts, and never overlap the previous cue.
         start = max(natural_start, cursor_end)
 
-        # Never speak after the original character finishes, and never overlap the next cue.
+        # Use the subtitle interval, plus any quiet gap before the next cue. This
+        # gives the Khmer line room to finish naturally without speaking over the
+        # next character.
         slot_end = natural_end
         has_next = index + 1 < len(voiced)
         if has_next:
             next_start = max(0, min(len(timeline), round(voiced[index + 1][0].start_ms * samples_per_ms)))
             if next_start > start:
-                slot_end = min(slot_end, next_start)
+                slot_end = min(max(slot_end, next_start), len(timeline))
             elif next_start == start and natural_end > start:
                 slot_end = max(start + 1, start + (natural_end - start) // 2)
         slot_end = min(slot_end, len(timeline))
@@ -580,9 +604,10 @@ def _render_voice_track(
         if not len(samples):
             continue
 
-        if tempo_used > 1.35:
+        if tempo_used > 1.02:
             warnings.append(
-                f'{description} was sped up ({tempo_used:.2f}×) to finish strictly before {cue.end_ms / 1000:.2f}s.'
+                f'{description} was sped up only as needed, with a maximum of {_MAX_HARD_TEMPO:.2f}×, '
+                'to keep the Khmer voice understandable.'
             )
 
         end = start + len(samples)
@@ -704,7 +729,8 @@ def _load_cue_samples(
     if len(samples) <= slot_samples:
         return samples, 1.0
 
-    # Slight 2% safety factor compensates for WSOLA frame rounding so output fits cleanly without clipping.
+    # Slight 2% safety factor compensates for WSOLA frame rounding. The cap
+    # avoids the harsh, unintelligible acceleration previously used for long cues.
     raw_tempo = len(samples) / slot_samples
     tempo = min(_MAX_HARD_TEMPO, raw_tempo * 1.02)
     trimmed_wav = scratch_prefix.with_suffix(".trim.wav")
@@ -727,5 +753,8 @@ def _load_cue_samples(
         out_pcm = wav.readframes(wav.getnframes())
     fitted = _trim_silence(np.frombuffer(out_pcm, dtype="<i2").astype(np.float32) / 32768.0, _DUB_SAMPLE_RATE)
     if len(fitted) > slot_samples:
-        fitted = _fit_exact_length(fitted, slot_samples)
+        # FFmpeg may return a few extra samples from resampling. Hard sample-rate
+        # interpolation here used to accelerate speech without preserving pitch.
+        # Trim only the tiny remainder; the caller adds a fade at the cut.
+        fitted = fitted[:slot_samples]
     return fitted, raw_tempo

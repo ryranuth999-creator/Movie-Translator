@@ -84,21 +84,12 @@ def parse_edge_voice_spec(voice_spec: str) -> tuple[str, str, str]:
 _EDGE_FETCH_TIMEOUT = 20.0
 _EDGE_PRIMARY_ATTEMPTS = 4
 _EDGE_FALLBACK_ATTEMPTS = 2
-_EDGE_ALT_VOICE = {
-    "km-KH-SreymomNeural": "km-KH-PisethNeural",
-    "km-KH-PisethNeural": "km-KH-SreymomNeural",
-}
-
-
 def _edge_voice_candidates(voice_spec: str) -> list[str]:
-    """Build ordered Edge TTS voice specs: requested -> neutral base -> alternate Khmer voice."""
+    """Build same-speaker fallback specs; never change to the other Khmer voice."""
     base, pitch, rate = parse_edge_voice_spec(voice_spec)
     candidates = [voice_spec]
     if pitch != "+0Hz" or rate != "+0%":
         candidates.append(base)
-    alt = _EDGE_ALT_VOICE.get(base)
-    if alt and alt not in candidates:
-        candidates.append(alt)
     return candidates
 
 

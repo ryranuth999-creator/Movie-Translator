@@ -1,4 +1,5 @@
 import logging
+import math
 import re
 import shutil
 import subprocess
@@ -8,6 +9,8 @@ from math import isfinite
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryFile
 from typing import BinaryIO
+
+from utils.validators import VIDEO_FORMATS
 
 
 logger = logging.getLogger(__name__)
@@ -166,6 +169,21 @@ def build_crop_filter(
     )
 
 
+def crop_percentages_for_aspect(width: int, height: int, aspect_ratio: float) -> tuple[float, float, float, float]:
+    """Return centered top, bottom, left, right crop percentages for a target aspect ratio."""
+    width, height, ratio = int(width), int(height), float(aspect_ratio)
+    if width <= 0 or height <= 0 or not math.isfinite(ratio) or ratio <= 0:
+        raise ValueError("Video dimensions and target aspect ratio must be positive.")
+    source_ratio = width / height
+    if math.isclose(source_ratio, ratio, rel_tol=1e-6):
+        return 0.0, 0.0, 0.0, 0.0
+    if source_ratio > ratio:
+        side = (1.0 - ratio / source_ratio) * 50.0
+        return 0.0, 0.0, side, side
+    side = (1.0 - source_ratio / ratio) * 50.0
+    return side, side, 0.0, 0.0
+
+
 def trim_video(
     source: Path,
     target: Path,
@@ -211,6 +229,356 @@ def trim_video(
             scratch.unlink(missing_ok=True)
     except OSError as exc:
         raise FFmpegError("FFmpeg could not write the trimmed video file.") from exc
+
+
+def _reel_filter_graph(
+    width: int,
+    height: int,
+    fit_mode: str,
+    position_x: float,
+    position_y: float,
+    background_color: str,
+    crop: tuple[float, float, float, float],
+) -> str:
+    import re
+
+    if fit_mode not in ("cover", "contain", "blur"):
+        raise ValueError("Choose Cover, Contain, or Blur background.")
+    color_match = re.fullmatch(r"#?([0-9a-fA-F]{6})", str(background_color))
+    if color_match is None:
+        raise ValueError("Background color must be a six-digit hex color.")
+    color = "0x" + color_match.group(1)
+    crop_filter = build_crop_filter(*crop)
+    source_filter = "[0:v:0]" + (f"{crop_filter}," if crop_filter else "")
+    cover_filter = (
+        f"scale={width}:{height}:force_original_aspect_ratio=increase:force_divisible_by=2,"
+        f"crop={width}:{height}:(iw-ow)*{float(position_x):.4f}:(ih-oh)*{float(position_y):.4f},setsar=1"
+    )
+    contain_filter = (
+        f"scale={width}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2,"
+        f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color={color},setsar=1"
+    )
+    if fit_mode == "cover":
+        return source_filter + cover_filter + "[vout]"
+    if fit_mode == "contain":
+        return source_filter + contain_filter + "[vout]"
+    sharp_filter = (
+        f"scale={width}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1"
+    )
+    return (
+        source_filter + "split[bg][fg];"
+        f"[bg]{cover_filter},boxblur=20:10[blurred];"
+        f"[fg]{sharp_filter}[sharp];"
+        "[blurred][sharp]overlay=(W-w)/2:(H-h)/2,setsar=1[vout]"
+    )
+
+
+def render_reel_preview(
+    source: Path,
+    target: Path,
+    *,
+    width: int = 1080,
+    height: int = 1920,
+    fit_mode: str = "cover",
+    position_x: float = 0.5,
+    position_y: float = 0.5,
+    background_color: str = "#000000",
+    crop: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0),
+    timestamp_seconds: float = 1.0,
+    binary: str | None = None,
+) -> Path:
+    """Render one frame using the same Reel layout graph as the final MP4 export."""
+    timestamp = float(timestamp_seconds)
+    if not math.isfinite(timestamp) or timestamp < 0 or not source.is_file():
+        raise ValueError("Choose an existing video and a valid preview time.")
+    if not (64 <= int(width) <= 4096 and 64 <= int(height) <= 4096):
+        raise ValueError("Output dimensions must be between 64 and 4096 pixels.")
+    if not (0 <= float(position_x) <= 1 and 0 <= float(position_y) <= 1):
+        raise ValueError("Reframe positions must be between 0 and 1.")
+    filters = _reel_filter_graph(int(width), int(height), fit_mode, position_x, position_y, background_color, crop)
+    executable = resolve_ffmpeg(binary)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with NamedTemporaryFile(dir=target.parent, suffix=".jpg", delete=False) as handle:
+            scratch = Path(handle.name)
+        try:
+            _run_ffmpeg(
+                [executable, "-hide_banner", "-loglevel", "error", "-nostdin", "-nostats", "-xerror", "-y",
+                 "-ss", f"{timestamp:.3f}", "-i", str(source.resolve()), "-filter_complex_threads", "1",
+                 "-filter_complex", filters, "-map", "[vout]", "-frames:v", "1", "-q:v", "2", "-an",
+                 "-f", "image2", str(scratch.resolve())],
+                action="preview the Reel layout", timeout=30,
+            )
+            scratch.replace(target)
+            return target
+        finally:
+            scratch.unlink(missing_ok=True)
+    except OSError as exc:
+        raise FFmpegError("FFmpeg could not render the Reel preview frame.") from exc
+
+
+def export_reel_video(
+    source: Path,
+    target: Path,
+    *,
+    width: int = 1080,
+    height: int = 1920,
+    fit_mode: str = "cover",
+    position_x: float = 0.5,
+    position_y: float = 0.5,
+    background_color: str = "#000000",
+    crop: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0),
+    binary: str | None = None,
+    timeout: float | None = None,
+) -> Path:
+    """Create a separate social-video MP4 with Cover, Contain, or blurred-background framing."""
+    width, height = int(width), int(height)
+    if not source.is_file():
+        raise ValueError("Choose an existing video to export.")
+    if not (64 <= width <= 4096 and 64 <= height <= 4096):
+        raise ValueError("Output dimensions must be between 64 and 4096 pixels.")
+    if not (0 <= float(position_x) <= 1 and 0 <= float(position_y) <= 1):
+        raise ValueError("Reframe positions must be between 0 and 1.")
+    filters = _reel_filter_graph(width, height, fit_mode, position_x, position_y, background_color, crop)
+    executable = resolve_ffmpeg(binary)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    command = [
+        executable, "-hide_banner", "-loglevel", "error", "-nostdin", "-nostats", "-xerror", "-y",
+        "-filter_complex_threads", "1", "-i", str(source.resolve()), "-filter_complex", filters,
+        "-map", "[vout]", "-map", "0:a:0?", "-c:v", "libx264", "-preset", "ultrafast",
+        "-threads", "1", "-crf", "23", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k",
+        "-movflags", "+faststart", "-shortest", "-f", "mp4",
+    ]
+    try:
+        with NamedTemporaryFile(dir=target.parent, suffix=".mp4", delete=False) as handle:
+            scratch = Path(handle.name)
+        try:
+            _run_ffmpeg([*command, str(scratch.resolve())], action="export the Reel video", timeout=timeout)
+            scratch.replace(target)
+            return target
+        finally:
+            scratch.unlink(missing_ok=True)
+    except OSError as exc:
+        raise FFmpegError("FFmpeg could not write the Reel export. Check available disk space and permissions.") from exc
+
+
+def remove_video_interval(
+    source: Path,
+    target: Path,
+    *,
+    start_seconds: float,
+    end_seconds: float,
+    binary: str | None = None,
+    timeout: float | None = None,
+) -> None:
+    """Remove the selected middle interval from video and audio, then join the remaining parts."""
+    start = float(start_seconds)
+    end = float(end_seconds)
+    if start < 0 or end <= start:
+        raise ValueError("Choose a valid section to remove.")
+    if not source.is_file():
+        raise ValueError("Choose an existing video file.")
+    suffix = source.suffix.lower().lstrip(".")
+    input_format = VIDEO_FORMATS.get(suffix)
+    if input_format is None:
+        raise ValueError("Choose an MP4, MOV, M4V, MKV, WebM, or AVI video.")
+    duration = probe_duration(source, input_format, binary, timeout=timeout)
+    if end >= duration:
+        raise ValueError("The section must end before the video ends so footage remains after it.")
+
+    executable = resolve_ffmpeg(binary)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    filters = (
+        f"[0:v:0]trim=start=0:end={start:.3f},setpts=PTS-STARTPTS[v0];"
+        f"[0:a:0]atrim=start=0:end={start:.3f},asetpts=PTS-STARTPTS[a0];"
+        f"[0:v:0]trim=start={end:.3f},setpts=PTS-STARTPTS[v1];"
+        f"[0:a:0]atrim=start={end:.3f},asetpts=PTS-STARTPTS[a1];"
+        "[v0][a0][v1][a1]concat=n=2:v=1:a=1[v][a]"
+    )
+    command = [
+        executable, "-hide_banner", "-loglevel", "error", "-nostdin", "-nostats", "-xerror", "-y",
+        "-filter_complex_threads", "1",
+        "-i", str(source.resolve()), "-filter_complex", filters,
+        "-map", "[v]", "-map", "[a]", "-c:v", "libx264", "-preset", "ultrafast", "-threads", "1", "-crf", "23",
+        "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-f", "mp4",
+    ]
+    try:
+        with NamedTemporaryFile(dir=target.parent, suffix=".mp4", delete=False) as handle:
+            scratch = Path(handle.name)
+        try:
+            _run_ffmpeg(
+                [*command, str(scratch.resolve())],
+                action="remove a section from the video",
+                timeout=timeout,
+            )
+            scratch.replace(target)
+        finally:
+            scratch.unlink(missing_ok=True)
+    except OSError as exc:
+        raise FFmpegError("FFmpeg could not write the video with the selected section removed.") from exc
+
+
+def extract_video_frame(
+    source: Path,
+    target: Path,
+    timestamp_seconds: float,
+    *,
+    binary: str | None = None,
+    timeout: float | None = None,
+) -> Path:
+    """Extract one high-quality JPEG frame at the requested video timestamp."""
+    timestamp = float(timestamp_seconds)
+    if not math.isfinite(timestamp) or timestamp < 0:
+        raise ValueError("Frame time must be a nonnegative number of seconds.")
+    if not source.is_file():
+        raise ValueError("Choose an existing video file.")
+    executable = resolve_ffmpeg(binary)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with NamedTemporaryFile(dir=target.parent, suffix=".jpg", delete=False) as handle:
+            scratch = Path(handle.name)
+        try:
+            _run_ffmpeg(
+                [
+                    executable, "-hide_banner", "-loglevel", "error", "-nostdin", "-nostats", "-xerror", "-y",
+                    "-threads", "1", "-ss", f"{timestamp:.3f}", "-i", str(source.resolve()),
+                    "-map", "0:v:0", "-frames:v", "1", "-q:v", "2", "-an", "-f", "image2",
+                    str(scratch.resolve()),
+                ],
+                action="capture a video frame",
+                timeout=timeout,
+            )
+            if not scratch.is_file() or scratch.stat().st_size == 0:
+                raise FFmpegError("No video frame exists at that time. Choose an earlier timestamp.")
+            scratch.replace(target)
+            return target
+        finally:
+            scratch.unlink(missing_ok=True)
+    except OSError as exc:
+        raise FFmpegError("FFmpeg could not save the selected video frame.") from exc
+
+
+def prepend_thumbnail_intro(
+    video: Path,
+    thumbnail: Path,
+    target: Path,
+    duration_seconds: float = 1.0,
+    *,
+    binary: str | None = None,
+    timeout: float | None = None,
+) -> Path:
+    """Create a separate MP4 with a silent thumbnail intro; never overwrite the source video."""
+    duration = float(duration_seconds)
+    if not math.isfinite(duration) or not 0.5 <= duration <= 3.0:
+        raise ValueError("Thumbnail intro duration must be between 0.5 and 3 seconds.")
+    if not video.is_file() or not thumbnail.is_file():
+        raise ValueError("Choose an existing dubbed video and thumbnail image.")
+
+    try:
+        import av
+
+        with av.open(str(video)) as container:
+            if not container.streams.video or not container.streams.audio:
+                raise ValueError("The dubbed video must contain both video and audio tracks.")
+            stream = container.streams.video[0]
+            width, height = stream.width, stream.height
+            frame_rate = stream.average_rate or stream.base_rate
+            fps = f"{frame_rate.numerator}/{frame_rate.denominator}" if frame_rate else "30"
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise FFmpegError("Could not read the dubbed video's resolution and frame rate.") from exc
+    if width < 2 or height < 2:
+        raise FFmpegError("The dubbed video has invalid dimensions.")
+
+    executable = resolve_ffmpeg(binary)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    filters = (
+        f"[0:v:0]scale={width}:{height}:force_original_aspect_ratio=increase,"
+        f"crop={width}:{height},setsar=1,fps={fps},format=yuv420p,trim=duration={duration:.3f},"
+        "setpts=PTS-STARTPTS[introv];"
+        f"[2:a:0]atrim=duration={duration:.3f},asetpts=PTS-STARTPTS,"
+        "aresample=48000,aformat=channel_layouts=stereo[introa];"
+        f"[1:v:0]scale={width}:{height},setsar=1,fps={fps},format=yuv420p,"
+        "setpts=PTS-STARTPTS[mainv];"
+        "[1:a:0]aresample=48000,aformat=channel_layouts=stereo,asetpts=PTS-STARTPTS[maina];"
+        "[introv][introa][mainv][maina]concat=n=2:v=1:a=1[v][a]"
+    )
+    command = [
+        executable, "-hide_banner", "-loglevel", "error", "-nostdin", "-nostats", "-xerror", "-y",
+        "-filter_complex_threads", "1", "-loop", "1", "-framerate", fps, "-t", f"{duration:.3f}",
+        "-i", str(thumbnail.resolve()), "-i", str(video.resolve()), "-f", "lavfi", "-t", f"{duration:.3f}",
+        "-i", "anullsrc=channel_layout=stereo:sample_rate=48000", "-filter_complex", filters,
+        "-map", "[v]", "-map", "[a]", "-c:v", "libx264", "-preset", "ultrafast", "-threads", "1",
+        "-crf", "23", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
+        "-f", "mp4",
+    ]
+    try:
+        with NamedTemporaryFile(dir=target.parent, suffix=".mp4", delete=False) as handle:
+            scratch = Path(handle.name)
+        try:
+            _run_ffmpeg(
+                [*command, str(scratch.resolve())],
+                action="add a thumbnail intro to the video",
+                timeout=timeout,
+            )
+            scratch.replace(target)
+            return target
+        finally:
+            scratch.unlink(missing_ok=True)
+    except OSError as exc:
+        raise FFmpegError("FFmpeg could not write the video with a thumbnail intro.") from exc
+
+
+def remove_video_interval(
+    source: Path,
+    target: Path,
+    *,
+    start_seconds: float,
+    end_seconds: float,
+    binary: str | None = None,
+    timeout: float | None = None,
+) -> None:
+    """Remove [start_seconds, end_seconds] from video and audio, then join the remaining parts."""
+    start = float(start_seconds)
+    end = float(end_seconds)
+    if start < 0 or end <= start:
+        raise ValueError("Choose a valid section to remove.")
+    if not source.is_file():
+        raise ValueError("Choose an existing video file.")
+    suffix = source.suffix.lower().lstrip(".")
+    input_format = VIDEO_FORMATS.get(suffix)
+    if input_format is None:
+        raise ValueError("Choose an MP4, MOV, M4V, MKV, WebM, or AVI video.")
+    duration = probe_duration(source, input_format, binary, timeout=timeout)
+    if end >= duration:
+        raise ValueError("The section must end before the video ends so there is footage to keep after it.")
+
+    executable = resolve_ffmpeg(binary)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    filters = (
+        f"[0:v:0]trim=start=0:end={start:.3f},setpts=PTS-STARTPTS[v0];"
+        f"[0:a:0]atrim=start=0:end={start:.3f},asetpts=PTS-STARTPTS[a0];"
+        f"[0:v:0]trim=start={end:.3f},setpts=PTS-STARTPTS[v1];"
+        f"[0:a:0]atrim=start={end:.3f},asetpts=PTS-STARTPTS[a1];"
+        "[v0][a0][v1][a1]concat=n=2:v=1:a=1[v][a]"
+    )
+    command = [
+        executable, "-hide_banner", "-loglevel", "error", "-nostdin", "-nostats", "-xerror", "-y",
+        "-i", str(source.resolve()), "-filter_complex", filters,
+        "-map", "[v]", "-map", "[a]", "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
+        "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-f", "mp4",
+    ]
+    try:
+        with NamedTemporaryFile(dir=target.parent, suffix=".mp4", delete=False) as handle:
+            scratch = Path(handle.name)
+        try:
+            _run_ffmpeg([*command, str(scratch.resolve())], action="remove a section from the video", timeout=timeout)
+            scratch.replace(target)
+        finally:
+            scratch.unlink(missing_ok=True)
+    except OSError as exc:
+        raise FFmpegError("FFmpeg could not write the video with the selected section removed.") from exc
 
 
 def crop_video(

@@ -25,8 +25,10 @@ from frontend.demo import DemoJob, DemoPreferences, DemoWorkspace
 from models.subtitle_model import Subtitle
 from services.ffmpeg_service import (
     FFmpegError,
+    crop_percentages_for_aspect,
     crop_video,
     is_browser_playable_video,
+    remove_video_interval,
     transcode_for_browser,
     trim_video,
 )
@@ -488,12 +490,36 @@ def _preview_frame_bytes(video: object | None) -> bytes | None:
 
 def _render_crop_controls(
     video: object | None, *, key_prefix: str, disabled: bool = False
-) -> tuple[int, int, int, int]:
+) -> tuple[float, float, float, float]:
     preset_key = f"{key_prefix}_crop_preset"
     top_key = f"{key_prefix}_crop_top"
     bottom_key = f"{key_prefix}_crop_bottom"
     left_key = f"{key_prefix}_crop_left"
     right_key = f"{key_prefix}_crop_right"
+    aspect_key = f"{key_prefix}_aspect_ratio"
+    frame_bytes = _preview_frame_bytes(video)
+
+    def _apply_aspect_ratio() -> None:
+        ratio_name = st.session_state.get(aspect_key, "Keep original")
+        ratios = {"9:16 · Portrait": 9 / 16, "1:1 · Square": 1.0, "16:9 · Landscape": 16 / 9, "4:3 · Classic": 4 / 3}
+        if ratio_name == "Keep original":
+            margins = (0.0, 0.0, 0.0, 0.0)
+        elif ratio_name in ratios and frame_bytes:
+            with Image.open(io.BytesIO(frame_bytes)) as image:
+                margins = crop_percentages_for_aspect(image.width, image.height, ratios[ratio_name])
+        else:
+            return
+        st.session_state[preset_key] = "Custom"
+        st.session_state[top_key], st.session_state[bottom_key], st.session_state[left_key], st.session_state[right_key] = margins
+
+    st.selectbox(
+        "Video aspect ratio",
+        ["Keep original", "9:16 · Portrait", "1:1 · Square", "16:9 · Landscape", "4:3 · Classic", "Custom crop"],
+        key=aspect_key,
+        on_change=_apply_aspect_ratio,
+        disabled=disabled,
+        help="Choose a ratio to crop the video around its center, or keep the original frame.",
+    )
 
     def _apply_preset() -> None:
         chosen = st.session_state.get(preset_key, "Custom")
@@ -503,6 +529,7 @@ def _render_crop_controls(
             st.session_state[bottom_key] = b
             st.session_state[left_key] = l
             st.session_state[right_key] = r
+            st.session_state[aspect_key] = "Custom crop"
 
     st.selectbox(
         "Crop preset",
@@ -512,13 +539,13 @@ def _render_crop_controls(
         disabled=disabled,
     )
     c1, c2 = st.columns(2)
-    top = c1.slider("Top %", 0, 40, key=top_key, disabled=disabled)
-    bottom = c2.slider("Bottom %", 0, 40, key=bottom_key, disabled=disabled)
+    mark_custom = lambda: st.session_state.__setitem__(aspect_key, "Custom crop")
+    top = c1.slider("Top %", 0.0, 40.0, step=0.1, key=top_key, disabled=disabled, on_change=mark_custom)
+    bottom = c2.slider("Bottom %", 0.0, 40.0, step=0.1, key=bottom_key, disabled=disabled, on_change=mark_custom)
     c3, c4 = st.columns(2)
-    left = c3.slider("Left %", 0, 40, key=left_key, disabled=disabled)
-    right = c4.slider("Right %", 0, 40, key=right_key, disabled=disabled)
+    left = c3.slider("Left %", 0.0, 40.0, step=0.1, key=left_key, disabled=disabled, on_change=mark_custom)
+    right = c4.slider("Right %", 0.0, 40.0, step=0.1, key=right_key, disabled=disabled, on_change=mark_custom)
 
-    frame_bytes = _preview_frame_bytes(video)
     if frame_bytes and (top or bottom or left or right):
         img = Image.open(io.BytesIO(frame_bytes))
         w, h = img.size
@@ -734,6 +761,82 @@ def video_trimmer(
     return None
 
 
+def remove_dubbed_video_section(
+    video: Path,
+    settings: Settings,
+    *,
+    key_prefix: str,
+    disabled: bool = False,
+) -> bool:
+    duration = _get_video_duration_seconds(video)
+    if duration is None or duration < 1.0:
+        st.info("Could not read the dubbed video's duration.")
+        return False
+
+    st.subheader("Remove a middle section", anchor=False)
+    st.caption("Enter times as MM:SS. The app removes that part from both video and audio, then joins the remaining parts.")
+    start_col, end_col = st.columns(2)
+    start_text = start_col.text_input("Remove from (MM:SS)", placeholder="02:32", key=f"{key_prefix}_remove_start")
+    end_text = end_col.text_input("Remove through (MM:SS)", placeholder="02:35", key=f"{key_prefix}_remove_end")
+    st.caption("This replaces the dubbed MP4 and uses one CPU thread to keep the computer responsive. Subtitle cue times and SRT are not shifted.")
+
+    def parse_timecode(value: str) -> float:
+        parts = value.strip().split(":")
+        if len(parts) != 2 or not parts[0].isdigit():
+            raise ValueError("Use MM:SS timecodes, such as 02:32.")
+        try:
+            seconds = float(parts[1])
+        except ValueError as exc:
+            raise ValueError("Use MM:SS timecodes, such as 02:32.") from exc
+        if not 0 <= seconds < 60:
+            raise ValueError("Seconds must be between 00 and 59.")
+        return int(parts[0]) * 60 + seconds
+
+    start = end = None
+    problem = "Enter both timecodes."
+    if start_text and end_text:
+        try:
+            start, end = parse_timecode(start_text), parse_timecode(end_text)
+            if end <= start:
+                problem = "The end time must be after the start time."
+            elif end >= duration:
+                problem = f"The end time must be before the video's end ({_format_mmss(duration)})."
+            else:
+                problem = ""
+                st.caption(f"This removes {_format_mmss(end - start)} and leaves about {_format_mmss(duration - (end - start))}.")
+        except ValueError as exc:
+            problem = str(exc)
+    if problem and start_text and end_text:
+        st.warning(problem)
+
+    if st.button(
+        "Remove section from dubbed MP4",
+        type="primary",
+        icon=":material/content_cut:",
+        key=f"{key_prefix}_remove_apply",
+        disabled=disabled or not start_text or not end_text or bool(problem),
+        width="stretch",
+    ):
+        assert start is not None and end is not None
+        with st.spinner("Removing the selected section and joining video/audio. This can take several minutes…"):
+            try:
+                remove_video_interval(
+                    video,
+                    video,
+                    start_seconds=start,
+                    end_seconds=end,
+                    binary=settings.ffmpeg_binary,
+                )
+                st.success("Section removed from the dubbed MP4. Video and audio remain in sync.")
+                st.caption("This changes the dubbed MP4 only; the subtitle cue times and SRT remain unchanged.")
+                return True
+            except (FFmpegError, ValueError) as exc:
+                st.error(str(exc))
+            except OSError:
+                st.error("Could not write the edited video. Check disk space and permissions.")
+    return False
+
+
 def upload_video_cropper(
     video: object,
     settings: Settings,
@@ -903,15 +1006,28 @@ _VOICE_ALIASES = {
 }
 
 
-def dub_voice_controls(key: str, voice: str, disabled: bool, overrides: str = "") -> str:
+def dub_voice_controls(
+    key: str, voice: str, disabled: bool, overrides: str = "", swap_auto_gender: bool = False,
+) -> tuple[str, bool]:
+    if voice not in _AUTO_DUB_VOICES:
+        st.caption("Single voice selected: this voice will be used for every cue. Speaker overrides are only available in auto or multi-voice mode.")
+        return "", False
     if voice in _AUTO_DUB_VOICES:
-        st.caption("Auto voices match speaker pitch in the movie (Piseth for male, Sreymom for female). Use Voice overrides to pin specific cues.")
+        st.caption("Auto voices estimate speaker gender from source pitch. Check the result and swap the mapping if the voices sound reversed.")
     with st.popover("Voice overrides"):
-        return st.text_area(
+        override_text = st.text_area(
             "Cue numbers and named voices", value=overrides, placeholder="1, 3-5 = Piseth\n2, 6 = Sreymom",
             key=f"{key}_overrides", disabled=disabled,
             help="Enter one assignment per line using cue numbers (e.g. 1, 3-5 = Piseth or 2, 6 = Sreymom). Gemini voice names and full Edge IDs also work.",
         )
+        swap = st.toggle(
+            "Swap male/female auto voices",
+            value=swap_auto_gender,
+            key=f"{key}_swap_auto_gender",
+            disabled=disabled or voice not in _AUTO_DUB_VOICES,
+            help="Use this when the automatic pitch detection assigns the male and female voices backwards.",
+        )
+        return override_text, swap
 
 
 def parse_dub_voices(text: str, cue_count: int) -> dict[int, str]:
@@ -957,6 +1073,7 @@ def saved_dub_controls(job_key: str, cues: tuple[Subtitle, ...]) -> dict:
         "voice": stored["voice"], "keep_background": stored["keep_background_audio"],
         "background_volume": stored["background_volume"], "voice_volume": stored["voice_volume"],
         "overrides": "\n".join(f"{', '.join(map(str, sorted(numbers)))} = {voice}" for voice, numbers in assignments.items()),
+        "swap_auto_gender": bool(stored.get("swap_auto_gender", False)),
     }
 
 
@@ -1025,10 +1142,12 @@ def khmer_dub_exporter(
         background_volume, voice_volume = dub_mix_controls(
             widget_key, keep_background, running, options.get("background_volume", 0.18), options.get("voice_volume", 1.0),
         )
-        overrides_text = dub_voice_controls(widget_key, voice, running, options.get("overrides", ""))
+        overrides_text, swap_auto_gender = dub_voice_controls(
+            widget_key, voice, running, options.get("overrides", ""), options.get("swap_auto_gender", False),
+        )
         st.session_state[options_key] = {
             "voice": voice, "keep_background": keep_background, "background_volume": background_volume,
-            "voice_volume": voice_volume, "overrides": overrides_text,
+            "voice_volume": voice_volume, "overrides": overrides_text, "swap_auto_gender": swap_auto_gender,
         }
         needs_key = not is_edge_voice(voice) and not settings.gemini_api_key
         if needs_key:
@@ -1070,6 +1189,7 @@ def khmer_dub_exporter(
                     voice_volume=voice_volume,
                     crop=active_crop,
                     voice_overrides=parse_dub_voices(overrides_text, len(cues)),
+                    swap_auto_gender=swap_auto_gender,
                 )
                 st.rerun()
             except (TTSError, FFmpegError, ValueError) as exc:

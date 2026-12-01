@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <style>
+    :root { color-scheme: dark; font-family: system-ui, sans-serif; }
+    body { margin: 0; background: transparent; color: #f1f5f9; }
+    video { width: 100%; max-height: 210px; background: #080b10; border-radius: 8px; }
+    button { margin-top: 8px; border: 0; border-radius: 6px; padding: 8px 12px; color: #05110f; background: #21d3b3; font-weight: 700; cursor: pointer; }
+    button:disabled { opacity: .45; cursor: default; }
+    #status { margin-left: 8px; color: #9ca3af; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <video id="movie" controls preload="metadata"></video>
+  <div><button id="capture" disabled>Use current playback time</button><span id="status">Loading video…</span></div>
+  <script>
+    const movie = document.getElementById("movie");
+    const capture = document.getElementById("capture");
+    const status = document.getElementById("status");
+    function send(type, extra = {}) {
+      window.parent.postMessage({ isStreamlitMessage: true, type, ...extra }, "*");
+    }
+    function setHeight() { send("streamlit:setFrameHeight", { height: document.body.scrollHeight }); }
+    movie.addEventListener("loadedmetadata", () => {
+      capture.disabled = false;
+      status.textContent = `Duration ${Math.floor(movie.duration / 60)}:${String(Math.floor(movie.duration % 60)).padStart(2, "0")}`;
+      setHeight();
+    });
+    movie.addEventListener("error", () => { status.textContent = "Could not preview this video format."; });
+    capture.addEventListener("click", () => {
+      const time = Math.max(0, Number(movie.currentTime) || 0);
+      send("streamlit:setComponentValue", { value: time });
+      status.textContent = `Selected ${Math.floor(time / 60)}:${String(Math.floor(time % 60)).padStart(2, "0")}`;
+    });
+    window.addEventListener("message", (event) => {
+      const message = event.data;
+      if (!message || message.type !== "streamlit:render") return;
+      const args = message.args || {};
+      if (args.video_url && movie.src !== args.video_url) movie.src = args.video_url;
+    });
+    send("streamlit:componentReady", { apiVersion: 1 });
+    setHeight();
+  </script>
+</body>
+</html>

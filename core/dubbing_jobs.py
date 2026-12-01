@@ -117,6 +117,7 @@ class DubbingWorker:
         keep_background_audio: bool = True, background_volume: float = 0.18, voice_volume: float = 1.0,
         crop: tuple[float, float, float, float] | None = None,
         voice_overrides: dict[int, str] | None = None,
+        swap_auto_gender: bool = False,
     ) -> None:
         if not subtitles:
             raise ValueError('There are no Khmer subtitles to dub.')
@@ -132,6 +133,7 @@ class DubbingWorker:
             'voice': voice, 'keep_background_audio': keep_background_audio,
             'background_volume': background_volume, 'voice_volume': voice_volume, 'crop': crop,
             'voice_overrides': voice_overrides or {},
+            'swap_auto_gender': bool(swap_auto_gender),
         }
         with self._lock:
             self._reserve(key)
@@ -246,6 +248,7 @@ class DubbingWorker:
                 keep_background_audio=options['keep_background_audio'], background_volume=options['background_volume'],
                 voice_volume=options['voice_volume'], crop=options['crop'],
                 voice_overrides={int(number): voice for number, voice in options['voice_overrides'].items()},
+                swap_auto_gender=bool(options.get('swap_auto_gender', False)),
                 cache_dir=self.cache_dir, legacy_cache=self.legacy_cache, state=(self.store, key),
                 stop=self._stop, publish=publish, work_root=video.parent,
             )
