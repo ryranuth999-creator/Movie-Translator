@@ -9,6 +9,7 @@ from core.dub_store import DUB_ACTIVE, DUB_RESUMABLE
 from core.job_store import ACTIVE, STAGES, TranslationJob
 from core.subtitle_generator import generate_srt
 from frontend.components import (
+    MAX_MERGE_VIDEOS,
     SETTINGS,
     VIDEO_TYPES,
     _dub_worker,
@@ -25,6 +26,7 @@ from frontend.components import (
     history_jobs,
     icon,
     lazy_file_bytes,
+    merge_uploaded_videos,
     open_editor,
     parse_dub_voices,
     render_video_player,
@@ -36,6 +38,8 @@ from frontend.components import (
     subtitle_frame,
     translation_worker,
     upload_video_cropper,
+    video_cover_editor,
+    video_logo_editor,
     video_trimmer,
     workspace,
 )
@@ -45,10 +49,41 @@ from services.tts_service import TTSError, is_edge_voice
 
 
 def upload_changed(key: str) -> None:
-    st.session_state["movie_upload"] = st.session_state[key]
+    raw = st.session_state.get(key)
+    files = list(raw) if isinstance(raw, list) else ([raw] if raw is not None else [])
     st.session_state.pop("cropped_upload_path", None)
+    st.session_state.pop("merge_upload_error", None)
+    if not files:
+        st.session_state.pop("movie_upload", None)
+        st.session_state.pop("movie_uploads", None)
+        st.session_state.pop("movie_uploads_truncated", None)
+        st.session_state.pop("merged_upload_path", None)
+        st.session_state.pop("merged_upload_signature", None)
+        st.session_state.pop("merged_upload_name", None)
+        st.session_state.pop("merged_upload_names", None)
+        return
+
     st.session_state.pop("active_translation_id", None)
     st.session_state.pop("new_translation_mode", None)
+    if len(files) == 1:
+        st.session_state["movie_upload"] = files[0]
+        st.session_state.pop("movie_uploads", None)
+        st.session_state.pop("movie_uploads_truncated", None)
+        st.session_state.pop("merged_upload_path", None)
+        st.session_state.pop("merged_upload_signature", None)
+        st.session_state.pop("merged_upload_name", None)
+        st.session_state.pop("merged_upload_names", None)
+    else:
+        capped = files[:MAX_MERGE_VIDEOS]
+        st.session_state["movie_upload"] = capped[0]
+        st.session_state["movie_uploads"] = capped
+        st.session_state["movie_uploads_truncated"] = len(files) > MAX_MERGE_VIDEOS
+        sig = tuple((f.name, int(getattr(f, "size", 0) or 0)) for f in capped)
+        if st.session_state.get("merged_upload_signature") != sig:
+            st.session_state.pop("merged_upload_path", None)
+            st.session_state.pop("merged_upload_signature", None)
+            st.session_state.pop("merged_upload_name", None)
+            st.session_state.pop("merged_upload_names", None)
 
 
 def progress_strip(job: TranslationJob | None) -> None:
@@ -113,9 +148,36 @@ session = workspace()
 dub_worker = _dub_worker()
 
 active_id = st.session_state.get("active_translation_id")
+pending_uploads = st.session_state.get("movie_uploads") or []
+if len(pending_uploads) >= 2:
+    merge_sig = tuple((f.name, int(getattr(f, "size", 0) or 0)) for f in pending_uploads)
+    merged_str = st.session_state.get("merged_upload_path")
+    if (
+        st.session_state.get("merged_upload_signature") != merge_sig
+        or not (merged_str and Path(merged_str).is_file())
+    ) and not st.session_state.get("merge_upload_error"):
+        with st.spinner(f"Auto-merging {len(pending_uploads)} videos into one MP4…"):
+            try:
+                merged_path = merge_uploaded_videos(pending_uploads, settings)
+                st.session_state["merged_upload_path"] = str(merged_path)
+                st.session_state["merged_upload_signature"] = merge_sig
+                st.session_state["merged_upload_names"] = [f.name for f in pending_uploads]
+                st.session_state["merged_upload_name"] = (
+                    f"{Path(pending_uploads[0].name).stem}_merged_{len(pending_uploads)}videos.mp4"
+                )
+                st.session_state["cropped_upload_path"] = str(merged_path)
+            except (FFmpegError, ValueError) as exc:
+                st.session_state["merge_upload_error"] = str(exc)
+            except OSError:
+                st.session_state["merge_upload_error"] = "Could not merge the uploaded videos. Check disk space and permissions."
+
 video = st.session_state.get("movie_upload")
+merged_upload_str = st.session_state.get("merged_upload_path")
+merged_upload = Path(merged_upload_str) if merged_upload_str and Path(merged_upload_str).is_file() else None
+merged_upload_name = st.session_state.get("merged_upload_name")
+merged_upload_names = st.session_state.get("merged_upload_names") or []
 recent_jobs = history_jobs()
-if active_id is None and video is None and not st.session_state.get("new_translation_mode") and recent_jobs:
+if active_id is None and video is None and merged_upload is None and not st.session_state.get("new_translation_mode") and recent_jobs:
     active_id = recent_jobs[0].project.id
     st.session_state["active_translation_id"] = active_id
 
@@ -130,7 +192,7 @@ saved_video_path = saved_source_video(active_id) if active_id else None
 
 cropped_upload_str = st.session_state.get("cropped_upload_path")
 cropped_upload = Path(cropped_upload_str) if cropped_upload_str and Path(cropped_upload_str).is_file() else None
-active_media = cropped_upload or (
+active_media = cropped_upload or merged_upload or (
     video if video is not None else (saved_video_path or (SAMPLE_VIDEO if saved and saved.sample_video else None))
 )
 
@@ -141,7 +203,9 @@ dub_job = dub_worker.get(dub_job_key)
 dub_running = dub_job is not None and dub_job.status in DUB_ACTIVE
 
 project_name = (
-    video.name if video is not None else (saved.project.name if saved else (active.project.name if active else "Untitled"))
+    merged_upload_name
+    if merged_upload is not None and merged_upload_name
+    else (video.name if video is not None else (saved.project.name if saved else (active.project.name if active else "Untitled")))
 )
 overall_status = (
     "In progress"
@@ -180,7 +244,7 @@ with bin_col:
     with st.container(border=True, key="nle_media_bin"):
         tool_tab = st.segmented_control(
             "Workspace",
-            ["Media", "AI Translation", "Audio Dub", "Crop", "Duration"],
+            ["Media", "AI Translation", "Audio Dub", "Crop", "Duration", "Cover", "Logo"],
             default="Media",
             label_visibility="collapsed",
             key="nle_tool_tab",
@@ -207,13 +271,22 @@ with bin_col:
                 st.rerun()
             upload_key = f"movie_upload_{st.session_state.get('movie_upload_version', 0)}"
             st.file_uploader(
-                "Import Media (MP4, MKV, MOV, WebM)",
+                f"Import Media (up to {MAX_MERGE_VIDEOS} videos · auto-merges into one MP4)",
                 type=list(VIDEO_TYPES),
+                accept_multiple_files=True,
                 key=upload_key,
                 on_change=upload_changed,
                 args=(upload_key,),
                 disabled=running or dub_running,
             )
+            if st.session_state.get("movie_uploads_truncated"):
+                st.warning(f"Maximum {MAX_MERGE_VIDEOS} videos can be merged at once. Using the first {MAX_MERGE_VIDEOS} videos.")
+            if merge_err := st.session_state.get("merge_upload_error"):
+                st.error(merge_err)
+            elif merged_upload is not None and merged_upload_names:
+                order_text = " → ".join(f"{idx}. {name}" for idx, name in enumerate(merged_upload_names, 1))
+                st.success(f"Auto-merged {len(merged_upload_names)} videos ({merged_upload.stat().st_size / 1024**2:.1f} MB)")
+                st.caption(order_text)
             selected_language = st.selectbox(
                 "Movie spoken language (choose exact language for best accuracy)",
                 list(SOURCE_LANGUAGES),
@@ -221,15 +294,18 @@ with bin_col:
                 format_func=lambda code: f"{SOURCE_LANGUAGES[code][0]} ({SOURCE_LANGUAGES[code][1]})",
                 disabled=running,
             )
-            if video is not None and ".km." in video.name.lower():
+            if video is not None and ".km." in video.name.lower() and merged_upload is None:
                 st.warning(
                     "This file (`*.km.*`) looks like a movie already dubbed into Khmer. "
                     "Upload the original foreign-language movie instead for accurate translation."
                 )
-            if cropped_upload is not None and video is not None:
-                st.caption(f"Active edited clip: {video.name} ({cropped_upload.stat().st_size / 1024**2:.1f} MB)")
-                if st.button("Reset crop/trim", icon=":material/restart_alt:", disabled=running or dub_running):
-                    st.session_state.pop("cropped_upload_path", None)
+            if cropped_upload is not None and cropped_upload != merged_upload and video is not None:
+                st.caption(f"Active edited clip: {project_name} ({cropped_upload.stat().st_size / 1024**2:.1f} MB)")
+                if st.button("Reset crop/trim/edits", icon=":material/restart_alt:", disabled=running or dub_running):
+                    if merged_upload is not None:
+                        st.session_state["cropped_upload_path"] = str(merged_upload)
+                    else:
+                        st.session_state.pop("cropped_upload_path", None)
                     st.rerun()
             if recent_jobs:
                 st.caption("Recent project media")
@@ -245,7 +321,14 @@ with bin_col:
                 )
                 if load_col.button("Load", width="stretch", disabled=running or dub_running):
                     st.session_state.pop("movie_upload", None)
+                    st.session_state.pop("movie_uploads", None)
+                    st.session_state.pop("movie_uploads_truncated", None)
                     st.session_state.pop("cropped_upload_path", None)
+                    st.session_state.pop("merged_upload_path", None)
+                    st.session_state.pop("merged_upload_signature", None)
+                    st.session_state.pop("merged_upload_name", None)
+                    st.session_state.pop("merged_upload_names", None)
+                    st.session_state.pop("merge_upload_error", None)
                     st.session_state.pop("new_translation_mode", None)
                     st.session_state["active_translation_id"] = chosen_recent
                     st.rerun()
@@ -381,6 +464,82 @@ with bin_col:
             else:
                 st.info("Import a movie in the Media tab first.")
 
+        elif tool_tab == "Cover":
+            st.html('<div class="studio-section-title">Movie Cover · Thumbnail &amp; Intro</div>')
+            cover_choices = ["Dubbed result", "Uploaded video"] if dub_output_path.is_file() else ["Uploaded video"]
+            cover_target_choice = st.segmented_control(
+                "Target",
+                cover_choices,
+                default=cover_choices[0],
+                key=f"nle_cover_target_{safe_id}",
+                disabled=running or dub_running,
+            )
+            if cover_target_choice == "Dubbed result" and dub_output_path.is_file():
+                covered_res = video_cover_editor(
+                    dub_output_path,
+                    settings,
+                    key_prefix=f"nle_dub_cover_{safe_id}",
+                    target_path=dub_output_path,
+                    disabled=dub_running,
+                )
+                if covered_res is not None:
+                    st.success("Cover applied to Khmer-dubbed MP4.")
+                    st.rerun()
+            elif active_media is not None:
+                cover_target = saved_video_path if (video is None and saved_video_path is not None) else None
+                covered_res = video_cover_editor(
+                    active_media,
+                    settings,
+                    key_prefix=f"upload_cover_{active_id or 'new'}",
+                    target_path=cover_target,
+                    disabled=running or dub_running,
+                )
+                if covered_res is not None:
+                    if video is not None:
+                        st.session_state["cropped_upload_path"] = str(covered_res)
+                    st.success("Cover applied to video.")
+                    st.rerun()
+            else:
+                st.info("Import a movie in the Media tab first.")
+
+        elif tool_tab == "Logo":
+            st.html('<div class="studio-section-title">Video Logo · Top-Left Overlay</div>')
+            logo_choices = ["Dubbed result", "Uploaded video"] if dub_output_path.is_file() else ["Uploaded video"]
+            logo_target_choice = st.segmented_control(
+                "Target",
+                logo_choices,
+                default=logo_choices[0],
+                key=f"nle_logo_target_{safe_id}",
+                disabled=running or dub_running,
+            )
+            if logo_target_choice == "Dubbed result" and dub_output_path.is_file():
+                logo_res = video_logo_editor(
+                    dub_output_path,
+                    settings,
+                    key_prefix=f"nle_dub_logo_{safe_id}",
+                    target_path=dub_output_path,
+                    disabled=dub_running,
+                )
+                if logo_res is not None:
+                    st.success("Logo added to Khmer-dubbed MP4.")
+                    st.rerun()
+            elif active_media is not None:
+                logo_target = saved_video_path if (video is None and saved_video_path is not None) else None
+                logo_res = video_logo_editor(
+                    active_media,
+                    settings,
+                    key_prefix=f"upload_logo_{active_id or 'new'}",
+                    target_path=logo_target,
+                    disabled=running or dub_running,
+                )
+                if logo_res is not None:
+                    if video is not None:
+                        st.session_state["cropped_upload_path"] = str(logo_res)
+                    st.success("Logo added to video.")
+                    st.rerun()
+            else:
+                st.info("Import a movie in the Media tab first.")
+
 with player_col:
     with st.container(border=True, key="nle_player_monitor"):
         p_head, p_switch = st.columns([1.4, 1.6], vertical_alignment="center")
@@ -426,7 +585,11 @@ with st.container(border=True, key="nle_timeline_panel"):
             ):
                 limit = st.get_option("server.maxUploadSize") * 1024**2
                 if cropped_upload is not None:
-                    cropped_name = f"{Path(video.name).stem}.mp4"
+                    cropped_name = (
+                        merged_upload_name
+                        if merged_upload_name
+                        else f"{Path(video.name).stem}.mp4"
+                    )
                     with cropped_upload.open("rb") as handle:
                         st.session_state["active_translation_id"] = worker.start(
                             handle, cropped_name, cropped_upload.stat().st_size, settings,

@@ -3,7 +3,7 @@ import re
 import shutil
 import subprocess
 import wave
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from math import isfinite
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryFile
@@ -211,6 +211,324 @@ def trim_video(
             scratch.unlink(missing_ok=True)
     except OSError as exc:
         raise FFmpegError("FFmpeg could not write the trimmed video file.") from exc
+
+
+def _probe_video_geometry(source: Path) -> tuple[int, int, float, bool]:
+    """Return (even_width, even_height, fps, has_audio) for a video file."""
+    width, height, fps, has_audio = 1280, 720, 30.0, False
+    try:
+        import av
+
+        with av.open(str(source)) as container:
+            if container.streams.video:
+                stream = container.streams.video[0]
+                ctx = stream.codec_context
+                if ctx.width and ctx.height:
+                    width = max(2, (int(ctx.width) // 2) * 2)
+                    height = max(2, (int(ctx.height) // 2) * 2)
+                rate = stream.average_rate or stream.base_rate
+                if rate is not None:
+                    val = float(rate)
+                    if isfinite(val) and 5.0 <= val <= 120.0:
+                        fps = val
+            has_audio = bool(container.streams.audio)
+    except Exception:
+        pass
+    return width, height, fps, has_audio
+
+
+def add_video_cover(
+    source: Path,
+    cover_image: Path,
+    target: Path,
+    *,
+    mode: str = "poster_and_intro",
+    intro_seconds: float = 2.0,
+    fit: str = "fill",
+    binary: str | None = None,
+    timeout: float | None = None,
+) -> None:
+    """Apply a cover image to an MP4 as an embedded poster thumbnail, an intro card, or both."""
+    if mode not in ("poster", "intro", "poster_and_intro"):
+        raise ValueError("Cover mode must be 'poster', 'intro', or 'poster_and_intro'.")
+    if fit not in ("fill", "fit"):
+        raise ValueError("Cover fit must be 'fill' or 'fit'.")
+    if not source.is_file():
+        raise ValueError("Source video file does not exist.")
+    if not cover_image.is_file():
+        raise ValueError("Cover image file does not exist.")
+
+    intro_dur = float(intro_seconds)
+    if mode in ("intro", "poster_and_intro") and not (0.2 <= intro_dur <= 15.0):
+        raise ValueError("Intro cover duration must be between 0.2 and 15 seconds.")
+
+    executable = resolve_ffmpeg(binary)
+    target.parent.mkdir(parents=True, exist_ok=True)
+
+    # Normalize any uploaded image (PNG/WebP/RGBA/CMYK) to clean RGB JPEG for universal MP4 compatibility.
+    from PIL import Image
+
+    try:
+        with NamedTemporaryFile(dir=target.parent, suffix=".jpg", delete=False) as img_handle:
+            normalized_cover = Path(img_handle.name)
+        with NamedTemporaryFile(dir=target.parent, suffix=".mp4", delete=False) as out_handle:
+            scratch = Path(out_handle.name)
+        try:
+            try:
+                with Image.open(cover_image) as img:
+                    rgb = img.convert("RGB")
+                    rgb.save(normalized_cover, format="JPEG", quality=92)
+            except Exception as exc:
+                raise ValueError("Could not read the cover image. Upload a valid JPG, PNG, or WebP file.") from exc
+
+            if mode == "poster":
+                head = [
+                    executable, "-hide_banner", "-loglevel", "error", "-nostdin", "-nostats", "-xerror", "-y",
+                    "-i", str(source.resolve()),
+                    "-i", str(normalized_cover.resolve()),
+                    "-map", "0:V:0", "-map", "0:a:0?", "-map", "1:v:0",
+                ]
+                tail = [
+                    "-c:v:1", "mjpeg", "-disposition:v:1", "attached_pic",
+                    "-movflags", "+faststart", "-f", "mp4",
+                    str(scratch.resolve()),
+                ]
+                if is_browser_playable_video(source):
+                    try:
+                        _run_ffmpeg(
+                            [*head, "-c:v:0", "copy", "-c:a", "copy", *tail],
+                            action="embed the video cover thumbnail", timeout=timeout,
+                        )
+                    except FFmpegError:
+                        _run_ffmpeg(
+                            [*head, "-c:v:0", "libx264", "-preset", "veryfast", "-crf", "22",
+                             "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", *tail],
+                            action="embed the video cover thumbnail", timeout=timeout,
+                        )
+                else:
+                    _run_ffmpeg(
+                        [*head, "-vf:v:0", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+                         "-c:v:0", "libx264", "-preset", "veryfast", "-crf", "22",
+                         "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", *tail],
+                        action="embed the video cover thumbnail", timeout=timeout,
+                    )
+            else:
+                width, height, fps, has_audio = _probe_video_geometry(source)
+                if fit == "fill":
+                    cover_scale = f"scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height}"
+                else:
+                    cover_scale = f"scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black"
+                fade_filter = f",fade=t=out:st={max(0.0, intro_dur - 0.3):.3f}:d=0.3" if intro_dur >= 0.8 else ""
+                filter_parts = [
+                    f"[1:v]{cover_scale},setsar=1,fps={fps:.3f},format=yuv420p{fade_filter},setpts=PTS-STARTPTS[vintro]",
+                    f"[0:V:0]scale={width}:{height}:flags=bicubic,setsar=1,fps={fps:.3f},format=yuv420p,setpts=PTS-STARTPTS[vmain]",
+                    "[vintro][vmain]concat=n=2:v=1:a=0[vout]",
+                ]
+                cmd = [
+                    executable, "-hide_banner", "-loglevel", "error", "-nostdin", "-nostats", "-xerror", "-y",
+                    "-i", str(source.resolve()),
+                    "-loop", "1", "-t", f"{intro_dur:.3f}", "-i", str(normalized_cover.resolve()),
+                ]
+                if mode == "poster_and_intro":
+                    cmd.extend(["-i", str(normalized_cover.resolve())])
+                if has_audio:
+                    filter_parts.extend([
+                        f"anullsrc=r=48000:cl=stereo,atrim=duration={intro_dur:.3f},asetpts=PTS-STARTPTS[aintro]",
+                        "[0:a:0]aresample=48000,aformat=channel_layouts=stereo,asetpts=PTS-STARTPTS[amain]",
+                        "[aintro][amain]concat=n=2:v=0:a=1[aout]",
+                    ])
+                cmd.extend(["-filter_complex", ";".join(filter_parts), "-map", "[vout]"])
+                if has_audio:
+                    cmd.extend(["-map", "[aout]"])
+                if mode == "poster_and_intro":
+                    cmd.extend(["-map", "2:v:0"])
+                cmd.extend([
+                    "-c:v:0", "libx264", "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p",
+                ])
+                if has_audio:
+                    cmd.extend(["-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"])
+                if mode == "poster_and_intro":
+                    cmd.extend(["-c:v:1", "mjpeg", "-disposition:v:1", "attached_pic"])
+                cmd.extend(["-movflags", "+faststart", "-f", "mp4", str(scratch.resolve())])
+                _run_ffmpeg(cmd, action="add the movie cover to the video", timeout=timeout)
+
+            scratch.replace(target)
+        finally:
+            scratch.unlink(missing_ok=True)
+            normalized_cover.unlink(missing_ok=True)
+    except OSError as exc:
+        raise FFmpegError("FFmpeg could not write the video with the cover image.") from exc
+
+
+def add_video_logo(
+    source: Path,
+    logo_image: Path,
+    target: Path,
+    *,
+    position: str = "top-left",
+    size_pct: float = 16.0,
+    opacity: float = 1.0,
+    margin_x_pct: float = 3.0,
+    margin_y_pct: float = 3.0,
+    binary: str | None = None,
+    timeout: float | None = None,
+) -> None:
+    """Overlay a logo image (PNG/JPG/WebP with alpha support) onto a video atomically."""
+    if position not in ("top-left", "top-right", "bottom-left", "bottom-right"):
+        raise ValueError("Logo position must be 'top-left', 'top-right', 'bottom-left', or 'bottom-right'.")
+    if not source.is_file():
+        raise ValueError("Source video file does not exist.")
+    if not logo_image.is_file():
+        raise ValueError("Logo image file does not exist.")
+
+    size = float(size_pct)
+    alpha = float(opacity)
+    mx = float(margin_x_pct)
+    my = float(margin_y_pct)
+    if not (2.0 <= size <= 60.0):
+        raise ValueError("Logo size must be between 2% and 60% of the video width.")
+    if not (0.05 <= alpha <= 1.0):
+        raise ValueError("Logo opacity must be between 5% and 100%.")
+    if not (0.0 <= mx <= 45.0 and 0.0 <= my <= 45.0):
+        raise ValueError("Logo margins must be between 0% and 45%.")
+
+    executable = resolve_ffmpeg(binary)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    width, height, _, _ = _probe_video_geometry(source)
+    logo_w = max(2, int(round(width * size / 100.0) // 2) * 2)
+    pad_x = max(0, int(round(width * mx / 100.0)))
+    pad_y = max(0, int(round(height * my / 100.0)))
+
+    coords = {
+        "top-left": (f"{pad_x}", f"{pad_y}"),
+        "top-right": (f"main_w-overlay_w-{pad_x}", f"{pad_y}"),
+        "bottom-left": (f"{pad_x}", f"main_h-overlay_h-{pad_y}"),
+        "bottom-right": (f"main_w-overlay_w-{pad_x}", f"main_h-overlay_h-{pad_y}"),
+    }
+    x_expr, y_expr = coords[position]
+
+    from PIL import Image
+
+    try:
+        with NamedTemporaryFile(dir=target.parent, suffix=".png", delete=False) as img_handle:
+            normalized_logo = Path(img_handle.name)
+        with NamedTemporaryFile(dir=target.parent, suffix=".mp4", delete=False) as out_handle:
+            scratch = Path(out_handle.name)
+        try:
+            try:
+                with Image.open(logo_image) as img:
+                    rgba = img.convert("RGBA")
+                    rgba.save(normalized_logo, format="PNG")
+            except Exception as exc:
+                raise ValueError("Could not read the logo image. Upload a valid PNG, JPG, or WebP file.") from exc
+
+            filter_complex = (
+                f"[0:V:0]scale=trunc(iw/2)*2:trunc(ih/2)*2[base];"
+                f"[1:v]scale={logo_w}:-1,format=rgba,colorchannelmixer=aa={alpha:.3f}[logo];"
+                f"[base][logo]overlay=x={x_expr}:y={y_expr}:format=auto[vout]"
+            )
+            base_cmd = [
+                executable, "-hide_banner", "-loglevel", "error", "-nostdin", "-nostats", "-xerror", "-y",
+                "-i", str(source.resolve()),
+                "-i", str(normalized_logo.resolve()),
+                "-filter_complex", filter_complex,
+                "-map", "[vout]", "-map", "0:a:0?",
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p",
+            ]
+            tail = ["-movflags", "+faststart", "-f", "mp4", str(scratch.resolve())]
+            try:
+                _run_ffmpeg(
+                    [*base_cmd, "-c:a", "copy", *tail],
+                    action="add the logo overlay to the video", timeout=timeout,
+                )
+            except FFmpegError:
+                _run_ffmpeg(
+                    [*base_cmd, "-c:a", "aac", "-b:a", "192k", *tail],
+                    action="add the logo overlay to the video", timeout=timeout,
+                )
+            scratch.replace(target)
+        finally:
+            scratch.unlink(missing_ok=True)
+            normalized_logo.unlink(missing_ok=True)
+    except OSError as exc:
+        raise FFmpegError("FFmpeg could not write the video with the logo overlay.") from exc
+
+
+def _probe_video_duration_fallback(source: Path) -> float:
+    try:
+        import av
+
+        with av.open(str(source)) as container:
+            if container.duration and container.duration > 0:
+                return max(0.1, float(container.duration) / 1_000_000.0)
+    except Exception:
+        pass
+    return 1.0
+
+
+def merge_videos(
+    sources: Sequence[Path],
+    target: Path,
+    *,
+    binary: str | None = None,
+    timeout: float | None = None,
+) -> Path:
+    """Concatenate 2 or more videos (mixed resolutions/codecs/audio) into one synced H.264 MP4."""
+    paths = [Path(p) for p in sources]
+    if len(paths) < 2:
+        raise ValueError("Select at least 2 videos to merge.")
+    for src in paths:
+        if not src.is_file():
+            raise ValueError(f"Video file does not exist: {src.name}")
+
+    executable = resolve_ffmpeg(binary)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    width, height, fps, _ = _probe_video_geometry(paths[0])
+
+    inputs: list[str] = []
+    filter_parts: list[str] = []
+    concat_inputs: list[str] = []
+    for idx, src in enumerate(paths):
+        inputs.extend(["-i", str(src.resolve())])
+        _, _, _, has_audio = _probe_video_geometry(src)
+        filter_parts.append(
+            f"[{idx}:V:0]scale={width}:{height}:force_original_aspect_ratio=decrease,"
+            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black,"
+            f"setsar=1,fps={fps:.3f},format=yuv420p,setpts=PTS-STARTPTS[v{idx}]"
+        )
+        if has_audio:
+            filter_parts.append(
+                f"[{idx}:a:0]aresample=48000,aformat=channel_layouts=stereo,asetpts=PTS-STARTPTS[a{idx}]"
+            )
+        else:
+            dur = _probe_video_duration_fallback(src)
+            filter_parts.append(
+                f"anullsrc=r=48000:cl=stereo,atrim=duration={dur:.3f},asetpts=PTS-STARTPTS[a{idx}]"
+            )
+        concat_inputs.append(f"[v{idx}][a{idx}]")
+
+    filter_parts.append(f"{''.join(concat_inputs)}concat=n={len(paths)}:v=1:a=1[vout][aout]")
+    command = [
+        executable, "-hide_banner", "-loglevel", "error", "-nostdin", "-nostats", "-xerror", "-y",
+        *inputs,
+        "-filter_complex", ";".join(filter_parts),
+        "-map", "[vout]", "-map", "[aout]",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+        "-movflags", "+faststart", "-f", "mp4",
+    ]
+
+    try:
+        with NamedTemporaryFile(dir=target.parent, suffix=".mp4", delete=False) as handle:
+            scratch = Path(handle.name)
+        try:
+            _run_ffmpeg([*command, str(scratch.resolve())], action="merge the uploaded videos", timeout=timeout)
+            scratch.replace(target)
+            return target
+        finally:
+            scratch.unlink(missing_ok=True)
+    except OSError as exc:
+        raise FFmpegError("FFmpeg could not write the merged video file.") from exc
 
 
 def crop_video(

@@ -7,6 +7,7 @@ from config.settings import language_label, load_settings
 from core.job_store import ACTIVE
 from frontend.components import (
     TRANSLATOR,
+    delete_all_movie_projects,
     delete_movie_project,
     display_date,
     download_srt,
@@ -22,6 +23,8 @@ from frontend.components import (
     saved_dubbed_video,
     status_markup,
     upload_video_cropper,
+    video_cover_editor,
+    video_logo_editor,
     video_trimmer,
     workspace,
 )
@@ -31,13 +34,58 @@ page_heading("Translation History", "Reopen subtitle projects, rename or delete 
 if notice := st.session_state.pop("history_notice", None):
     st.success(notice)
 
+all_jobs = history_jobs()
+deletable_count = sum(1 for item in all_jobs if item.status not in ACTIVE)
+
 with st.container(key="history_filters"):
-    search_column, filter_column = st.columns([2, 1])
+    search_column, filter_column, clear_column = st.columns([2, 1, 0.9], vertical_alignment="bottom")
     search = search_column.text_input("Search movies", placeholder="Search by movie name")
     status = filter_column.selectbox("Status", ("All statuses", "Completed", "In progress", "Failed"))
+    if clear_column.button(
+        "Remove all",
+        icon=":material/delete_sweep:",
+        width="stretch",
+        disabled=deletable_count == 0,
+        help="Remove all completed and failed movies from history",
+    ):
+        st.session_state["confirm_delete_all_history"] = not st.session_state.get("confirm_delete_all_history", False)
+        st.session_state.pop("rename_movie_id", None)
+        st.session_state.pop("confirm_delete_movie", None)
+        st.rerun()
+
+if st.session_state.get("confirm_delete_all_history") and deletable_count > 0:
+    st.warning(
+        f"Remove all **{deletable_count:,}** saved movies, subtitles, and Khmer-dubbed videos from history? "
+        "This cannot be undone."
+    )
+    confirm_all_col, cancel_all_col, _ = st.columns([1.4, 0.9, 3])
+    with confirm_all_col:
+        if st.button(
+            "Confirm remove all",
+            type="primary",
+            icon=":material/delete_forever:",
+            key="confirm_remove_all_history",
+            width="stretch",
+        ):
+            try:
+                deleted, skipped = delete_all_movie_projects()
+                st.session_state.pop("confirm_delete_all_history", None)
+                st.session_state.pop("rename_movie_id", None)
+                st.session_state.pop("confirm_delete_movie", None)
+                if skipped:
+                    st.session_state["history_notice"] = f"Removed {deleted:,} movies ({skipped:,} active job kept running)."
+                else:
+                    st.session_state["history_notice"] = f"Removed all {deleted:,} movies from history."
+                st.rerun()
+            except (ValueError, OSError) as exc:
+                st.error(str(exc))
+    with cancel_all_col:
+        if st.button("Cancel", key="cancel_remove_all_history", width="stretch"):
+            st.session_state.pop("confirm_delete_all_history", None)
+            st.rerun()
 
 jobs = [
-    job for job in history_jobs()
+    job for job in all_jobs
     if search.strip().casefold() in job.project.name.casefold()
     and (status == "All statuses" or job.status == status or (status == "In progress" and job.status in ACTIVE))
 ]
@@ -174,6 +222,26 @@ if job.status == "Completed":
         )
         if trimmed_res is not None:
             st.success("Khmer-dubbed video duration updated.")
+            st.rerun()
+        covered_res = video_cover_editor(
+            dubbed_path,
+            load_settings(),
+            key_prefix=f"history_cover_{selected}",
+            target_path=dubbed_path,
+            in_expander=True,
+        )
+        if covered_res is not None:
+            st.success("Cover applied to Khmer-dubbed video.")
+            st.rerun()
+        logo_res = video_logo_editor(
+            dubbed_path,
+            load_settings(),
+            key_prefix=f"history_logo_{selected}",
+            target_path=dubbed_path,
+            in_expander=True,
+        )
+        if logo_res is not None:
+            st.success("Logo added to Khmer-dubbed video.")
             st.rerun()
         stem = Path(job.project.name).stem.removesuffix(".km")
         st.download_button(

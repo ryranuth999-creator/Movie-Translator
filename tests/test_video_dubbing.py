@@ -22,9 +22,12 @@ from core.video_dubber import _normalize_cue_loudness, _render_voice_track, _tri
 from models.subtitle_model import Subtitle
 from services.ffmpeg_service import (
     FFmpegError,
+    add_video_cover,
+    add_video_logo,
     build_crop_filter,
     crop_video,
     is_browser_playable_video,
+    merge_videos,
     resolve_ffmpeg,
     transcode_for_browser,
     trim_video,
@@ -580,3 +583,105 @@ class VideoDubbingTests(TestCase):
         self.assertTrue(any(v == "km-KH-PisethNeural|+10Hz|+3%" for _, v in seen))
         self.assertTrue(any(v == "km-KH-PisethNeural" for _, v in seen))
         self.assertEqual(seen[-1][1], "km-KH-SreymomNeural")
+
+    def test_add_video_cover_supports_poster_intro_and_combined_modes(self):
+        import av
+        from PIL import Image
+
+        with TemporaryDirectory() as directory:
+            cover = Path(directory) / "poster.png"
+            Image.new("RGBA", (120, 80), (40, 224, 185, 255)).save(cover, format="PNG")
+
+            base_duration = get_video_duration(self.movie, "mp4")
+
+            poster_out = Path(directory) / "poster_only.mp4"
+            add_video_cover(self.movie, cover, poster_out, mode="poster")
+            self.assertTrue(is_browser_playable_video(poster_out))
+            self.assertAlmostEqual(get_video_duration(poster_out, "mp4"), base_duration, delta=0.1)
+            with av.open(str(poster_out)) as container:
+                self.assertEqual(len(container.streams.video), 2)
+                self.assertTrue(container.streams.video[1].disposition.attached_pic)
+
+            combo_out = Path(directory) / "poster_and_intro.mp4"
+            add_video_cover(self.movie, cover, combo_out, mode="poster_and_intro", intro_seconds=1.5, fit="fill")
+            self.assertTrue(is_browser_playable_video(combo_out))
+            self.assertAlmostEqual(get_video_duration(combo_out, "mp4"), base_duration + 1.5, delta=0.25)
+            with av.open(str(combo_out)) as container:
+                self.assertEqual(len(container.streams.video), 2)
+                self.assertTrue(container.streams.video[1].disposition.attached_pic)
+                self.assertEqual(len(container.streams.audio), 1)
+
+            intro_out = Path(directory) / "intro_only.mp4"
+            add_video_cover(self.movie, cover, intro_out, mode="intro", intro_seconds=1.0, fit="fit")
+            self.assertTrue(is_browser_playable_video(intro_out))
+            self.assertAlmostEqual(get_video_duration(intro_out, "mp4"), base_duration + 1.0, delta=0.25)
+            with av.open(str(intro_out)) as container:
+                self.assertEqual(len(container.streams.video), 1)
+                self.assertEqual(len(container.streams.audio), 1)
+
+    def test_add_video_logo_overlays_transparent_png_at_top_left(self):
+        import av
+        from PIL import Image
+
+        with TemporaryDirectory() as directory:
+            logo = Path(directory) / "brand.png"
+            # Bright red square logo with full opacity
+            Image.new("RGBA", (40, 40), (240, 20, 20, 255)).save(logo, format="PNG")
+            out = Path(directory) / "with_logo.mp4"
+
+            add_video_logo(
+                self.movie,
+                logo,
+                out,
+                position="top-left",
+                size_pct=25.0,
+                opacity=1.0,
+                margin_x_pct=2.0,
+                margin_y_pct=2.0,
+            )
+            self.assertTrue(is_browser_playable_video(out))
+            with av.open(str(out)) as container:
+                self.assertEqual(len(container.streams.video), 1)
+                self.assertEqual(len(container.streams.audio), 1)
+                frame = next(container.decode(video=0)).to_image().convert("RGB")
+                # Top-left area where logo sits should now be strongly red; bottom-right stays black
+                tl_r, tl_g, tl_b = frame.getpixel((10, 10))
+                br_r, br_g, br_b = frame.getpixel((frame.width - 5, frame.height - 5))
+                self.assertGreater(tl_r, 150)
+                self.assertLess(tl_g, 80)
+                self.assertLess(br_r, 40)
+
+    def test_merge_videos_combines_up_to_five_mixed_clips_into_one_synced_mp4(self):
+        import av
+
+        ffmpeg = resolve_ffmpeg()
+        with TemporaryDirectory() as directory:
+            # Build 3 clips with different resolutions/audio (one clip silent) and merge them
+            c1 = Path(directory) / "c1.mp4"
+            c2 = Path(directory) / "c2.mp4"
+            c3 = Path(directory) / "c3.mp4"
+            subprocess.run(
+                [ffmpeg, "-v", "error", "-f", "lavfi", "-i", "color=c=red:s=96x64:r=10:d=1",
+                 "-f", "lavfi", "-i", "sine=frequency=220:d=1", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", str(c1)],
+                check=True,
+            )
+            subprocess.run(
+                [ffmpeg, "-v", "error", "-f", "lavfi", "-i", "color=c=blue:s=128x96:r=15:d=1",
+                 "-c:v", "libx264", "-pix_fmt", "yuv420p", str(c2)],
+                check=True,
+            )
+            subprocess.run(
+                [ffmpeg, "-v", "error", "-f", "lavfi", "-i", "color=c=green:s=64x64:r=10:d=1",
+                 "-f", "lavfi", "-i", "sine=frequency=440:d=1", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", str(c3)],
+                check=True,
+            )
+
+            merged = Path(directory) / "merged.mp4"
+            merge_videos([c1, c2, c3], merged)
+            self.assertTrue(is_browser_playable_video(merged))
+            self.assertAlmostEqual(get_video_duration(merged, "mp4"), 3.0, delta=0.3)
+            with av.open(str(merged)) as container:
+                self.assertEqual(len(container.streams.video), 1)
+                self.assertEqual(len(container.streams.audio), 1)
+                self.assertEqual(container.streams.video[0].width, 96)
+                self.assertEqual(container.streams.video[0].height, 64)

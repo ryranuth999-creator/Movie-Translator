@@ -25,8 +25,11 @@ from frontend.demo import DemoJob, DemoPreferences, DemoWorkspace
 from models.subtitle_model import Subtitle
 from services.ffmpeg_service import (
     FFmpegError,
+    add_video_cover,
+    add_video_logo,
     crop_video,
     is_browser_playable_video,
+    merge_videos,
     transcode_for_browser,
     trim_video,
 )
@@ -54,6 +57,7 @@ _STATIC_MEDIA_DIR = Path(__file__).resolve().parents[1] / "static" / "_media"
 _UPLOAD_CACHE_DIR = TEMP_DIR / "playback-cache"
 _MAX_STATIC_MEDIA_FILES = 8
 _MAX_UPLOAD_CACHE_FILES = 4
+MAX_MERGE_VIDEOS = 5
 # Streamlit's /app/static/ endpoint returns 404 for files > 200 MB (MAX_APP_STATIC_FILE_SIZE).
 _STATIC_SERVING_MAX_BYTES = 195 * 1024 * 1024
 
@@ -420,9 +424,40 @@ def saved_dubbed_video(project_id: str) -> Path | None:
 def reset_movie() -> None:
     st.session_state.pop("active_translation_id", None)
     st.session_state.pop("movie_upload", None)
+    st.session_state.pop("movie_uploads", None)
+    st.session_state.pop("movie_uploads_truncated", None)
     st.session_state.pop("cropped_upload_path", None)
+    st.session_state.pop("merged_upload_path", None)
+    st.session_state.pop("merged_upload_signature", None)
+    st.session_state.pop("merged_upload_name", None)
+    st.session_state.pop("merged_upload_names", None)
+    st.session_state.pop("merge_upload_error", None)
     st.session_state["new_translation_mode"] = True
     st.session_state["movie_upload_version"] = st.session_state.get("movie_upload_version", 0) + 1
+
+
+def merge_uploaded_videos(uploads: list[object], settings: Settings) -> Path:
+    """Stage 2–5 uploaded videos and auto-merge them into one browser-playable MP4."""
+    selected = list(uploads)[:MAX_MERGE_VIDEOS]
+    if len(selected) < 2:
+        raise ValueError("Upload at least 2 videos to merge.")
+    merged_dir = TEMP_DIR / "merged-uploads"
+    merged_dir.mkdir(parents=True, exist_ok=True)
+    dest = merged_dir / f"merged_{uuid4().hex[:12]}.mp4"
+    with temporary_folder(TEMP_DIR, "merge-src-") as folder:
+        staged_paths: list[Path] = []
+        for idx, item in enumerate(selected, 1):
+            if isinstance(item, Path):
+                staged_paths.append(item)
+                continue
+            name = getattr(item, "name", f"clip_{idx}.mp4")
+            suffix = validate_video(name, None, None)
+            staged = folder / f"clip_{idx:02d}.{suffix}"
+            stage_upload(item, staged, None, None)
+            staged_paths.append(staged)
+        merge_videos(staged_paths, dest, binary=settings.ffmpeg_binary)
+    _prune_dir(merged_dir, 4, keep=dest)
+    return dest
 
 
 _CROP_PRESETS: dict[str, tuple[int, int, int, int]] = {
@@ -734,6 +769,339 @@ def video_trimmer(
     return None
 
 
+def apply_cover_to_video_file(
+    video: object,
+    cover_upload: object,
+    target_path: Path,
+    settings: Settings,
+    *,
+    mode: str = "poster_and_intro",
+    intro_seconds: float = 2.0,
+    fit: str = "fill",
+    fallback_name: str = "movie.mp4",
+) -> Path:
+    cover_bytes = cover_upload.getvalue() if hasattr(cover_upload, "getvalue") else Path(cover_upload).read_bytes()
+    cover_name = getattr(cover_upload, "name", "cover.jpg")
+    cover_ext = Path(str(cover_name)).suffix.lower() or ".jpg"
+    with temporary_folder(TEMP_DIR, "cover-src-") as folder:
+        staged_cover = folder / f"cover{cover_ext}"
+        staged_cover.write_bytes(cover_bytes)
+        if isinstance(video, Path):
+            add_video_cover(
+                video,
+                staged_cover,
+                target_path,
+                mode=mode,
+                intro_seconds=intro_seconds,
+                fit=fit,
+                binary=settings.ffmpeg_binary,
+            )
+            return target_path
+
+        name = getattr(video, "name", fallback_name)
+        suffix = validate_video(name, None, None)
+        staged_video = folder / f"source.{suffix}"
+        stage_upload(video, staged_video, None, None)
+        add_video_cover(
+            staged_video,
+            staged_cover,
+            target_path,
+            mode=mode,
+            intro_seconds=intro_seconds,
+            fit=fit,
+            binary=settings.ffmpeg_binary,
+        )
+    return target_path
+
+
+def video_cover_editor(
+    video: object,
+    settings: Settings,
+    *,
+    key_prefix: str,
+    target_path: Path | None = None,
+    disabled: bool = False,
+    in_expander: bool = False,
+) -> Path | None:
+    """Render Cover Image / Thumbnail & Intro controls for a video."""
+    if in_expander:
+        exp = st.expander("Movie cover / Thumbnail", icon=":material/image:", key=f"{key_prefix}_cover_exp", on_change="rerun")
+        if not exp.open:
+            return None
+        container = exp
+    else:
+        container = st.container()
+
+    with container:
+        cover_file = st.file_uploader(
+            "Upload movie cover image (JPG, PNG, WebP)",
+            type=["jpg", "jpeg", "png", "webp"],
+            key=f"{key_prefix}_cover_upload",
+            disabled=disabled,
+        )
+        if cover_file is not None:
+            st.image(cover_file, caption=f"Cover preview · {cover_file.name}", width=240)
+
+        mode_label = st.segmented_control(
+            "Cover style",
+            ["Cover + Intro", "Thumbnail only", "Intro only"],
+            default="Cover + Intro",
+            key=f"{key_prefix}_cover_mode",
+            disabled=disabled,
+        )
+        mode_map = {
+            "Cover + Intro": "poster_and_intro",
+            "Thumbnail only": "poster",
+            "Intro only": "intro",
+        }
+        mode = mode_map.get(mode_label or "Cover + Intro", "poster_and_intro")
+
+        intro_seconds = 2.0
+        fit = "fill"
+        if mode != "poster":
+            c1, c2 = st.columns([1.2, 1], vertical_alignment="bottom")
+            intro_seconds = float(
+                c1.slider(
+                    "Intro cover duration (seconds)",
+                    min_value=0.5,
+                    max_value=5.0,
+                    value=2.0,
+                    step=0.5,
+                    key=f"{key_prefix}_cover_intro_sec",
+                    disabled=disabled,
+                )
+            )
+            fit_choice = c2.segmented_control(
+                "Image fit",
+                ["Fill", "Fit"],
+                default="Fill",
+                key=f"{key_prefix}_cover_fit",
+                disabled=disabled,
+            )
+            fit = "fit" if fit_choice == "Fit" else "fill"
+            st.caption("Adds the cover at the start of the video and keeps video + Khmer audio locked in sync.")
+        else:
+            st.caption("Embeds the cover image as the MP4 thumbnail/poster instantly with zero re-encoding.")
+
+        if st.button(
+            "Apply cover to video",
+            type="primary",
+            icon=":material/image:",
+            key=f"{key_prefix}_cover_apply",
+            disabled=disabled or cover_file is None,
+            width="stretch",
+        ):
+            dest = target_path or (TEMP_DIR / "cropped-uploads" / f"{uuid4().hex}.mp4")
+            with st.spinner("Adding movie cover with FFmpeg…"):
+                try:
+                    return apply_cover_to_video_file(
+                        video,
+                        cover_file,
+                        dest,
+                        settings,
+                        mode=mode,
+                        intro_seconds=intro_seconds,
+                        fit=fit,
+                    )
+                except (FFmpegError, ValueError) as exc:
+                    st.error(str(exc))
+                except OSError:
+                    st.error("Could not write the video with cover. Check disk space and permissions.")
+    return None
+
+
+def apply_logo_to_video_file(
+    video: object,
+    logo_upload: object,
+    target_path: Path,
+    settings: Settings,
+    *,
+    position: str = "top-left",
+    size_pct: float = 16.0,
+    opacity: float = 1.0,
+    margin_x_pct: float = 3.0,
+    margin_y_pct: float = 3.0,
+    fallback_name: str = "movie.mp4",
+) -> Path:
+    logo_bytes = logo_upload.getvalue() if hasattr(logo_upload, "getvalue") else Path(logo_upload).read_bytes()
+    logo_name = getattr(logo_upload, "name", "logo.png")
+    logo_ext = Path(str(logo_name)).suffix.lower() or ".png"
+    with temporary_folder(TEMP_DIR, "logo-src-") as folder:
+        staged_logo = folder / f"logo{logo_ext}"
+        staged_logo.write_bytes(logo_bytes)
+        if isinstance(video, Path):
+            add_video_logo(
+                video,
+                staged_logo,
+                target_path,
+                position=position,
+                size_pct=size_pct,
+                opacity=opacity,
+                margin_x_pct=margin_x_pct,
+                margin_y_pct=margin_y_pct,
+                binary=settings.ffmpeg_binary,
+            )
+            return target_path
+
+        name = getattr(video, "name", fallback_name)
+        suffix = validate_video(name, None, None)
+        staged_video = folder / f"source.{suffix}"
+        stage_upload(video, staged_video, None, None)
+        add_video_logo(
+            staged_video,
+            staged_logo,
+            target_path,
+            position=position,
+            size_pct=size_pct,
+            opacity=opacity,
+            margin_x_pct=margin_x_pct,
+            margin_y_pct=margin_y_pct,
+            binary=settings.ffmpeg_binary,
+        )
+    return target_path
+
+
+def _compose_logo_preview(
+    frame_bytes: bytes,
+    logo_bytes: bytes,
+    *,
+    position: str,
+    size_pct: float,
+    opacity: float,
+    margin_x_pct: float,
+    margin_y_pct: float,
+) -> Image.Image | None:
+    try:
+        base = Image.open(io.BytesIO(frame_bytes)).convert("RGBA")
+        logo = Image.open(io.BytesIO(logo_bytes)).convert("RGBA")
+        bw, bh = base.size
+        target_w = max(4, int(round(bw * size_pct / 100.0)))
+        target_h = max(4, int(round(logo.height * (target_w / max(1, logo.width)))))
+        logo = logo.resize((target_w, target_h), Image.Resampling.LANCZOS)
+        if opacity < 1.0:
+            r, g, b, a = logo.split()
+            a = a.point(lambda val: int(round(val * opacity)))
+            logo = Image.merge("RGBA", (r, g, b, a))
+        px = max(0, int(round(bw * margin_x_pct / 100.0)))
+        py = max(0, int(round(bh * margin_y_pct / 100.0)))
+        if position == "top-right":
+            pos = (max(0, bw - target_w - px), py)
+        elif position == "bottom-left":
+            pos = (px, max(0, bh - target_h - py))
+        elif position == "bottom-right":
+            pos = (max(0, bw - target_w - px), max(0, bh - target_h - py))
+        else:
+            pos = (px, py)
+        base.alpha_composite(logo, dest=pos)
+        return base.convert("RGB")
+    except Exception:
+        return None
+
+
+def video_logo_editor(
+    video: object,
+    settings: Settings,
+    *,
+    key_prefix: str,
+    target_path: Path | None = None,
+    disabled: bool = False,
+    in_expander: bool = False,
+) -> Path | None:
+    """Render Logo watermark overlay controls (default Top-Left) with live composite preview."""
+    if in_expander:
+        exp = st.expander("Add logo to video", icon=":material/branding_watermark:", key=f"{key_prefix}_logo_exp", on_change="rerun")
+        if not exp.open:
+            return None
+        container = exp
+    else:
+        container = st.container()
+
+    with container:
+        logo_file = st.file_uploader(
+            "Upload logo image (PNG with transparency, JPG, WebP)",
+            type=["png", "jpg", "jpeg", "webp"],
+            key=f"{key_prefix}_logo_upload",
+            disabled=disabled,
+        )
+        pos_label = st.segmented_control(
+            "Logo position",
+            ["Top-Left", "Top-Right", "Bottom-Left", "Bottom-Right"],
+            default="Top-Left",
+            key=f"{key_prefix}_logo_pos",
+            disabled=disabled,
+        )
+        pos_map = {
+            "Top-Left": "top-left",
+            "Top-Right": "top-right",
+            "Bottom-Left": "bottom-left",
+            "Bottom-Right": "bottom-right",
+        }
+        position = pos_map.get(pos_label or "Top-Left", "top-left")
+
+        c1, c2 = st.columns(2)
+        size_pct = float(
+            c1.slider("Logo size (% width)", 4, 45, 16, key=f"{key_prefix}_logo_size", disabled=disabled)
+        )
+        opacity_pct = int(
+            c2.slider("Opacity (%)", 15, 100, 100, key=f"{key_prefix}_logo_opacity", disabled=disabled)
+        )
+        c3, c4 = st.columns(2)
+        margin_x = float(
+            c3.slider("Left / Right margin %", 0, 25, 3, key=f"{key_prefix}_logo_mx", disabled=disabled)
+        )
+        margin_y = float(
+            c4.slider("Top / Bottom margin %", 0, 25, 3, key=f"{key_prefix}_logo_my", disabled=disabled)
+        )
+
+        if logo_file is not None:
+            frame_bytes = _preview_frame_bytes(video)
+            preview = (
+                _compose_logo_preview(
+                    frame_bytes,
+                    logo_file.getvalue(),
+                    position=position,
+                    size_pct=size_pct,
+                    opacity=opacity_pct / 100.0,
+                    margin_x_pct=margin_x,
+                    margin_y_pct=margin_y,
+                )
+                if frame_bytes
+                else None
+            )
+            if preview is not None:
+                st.image(preview, caption=f"Logo preview ({pos_label or 'Top-Left'})", width="content")
+            else:
+                st.image(logo_file, caption=f"Logo · {logo_file.name}", width=160)
+
+        if st.button(
+            "Apply logo to video",
+            type="primary",
+            icon=":material/branding_watermark:",
+            key=f"{key_prefix}_logo_apply",
+            disabled=disabled or logo_file is None,
+            width="stretch",
+        ):
+            dest = target_path or (TEMP_DIR / "cropped-uploads" / f"{uuid4().hex}.mp4")
+            with st.spinner("Adding logo to video with FFmpeg…"):
+                try:
+                    return apply_logo_to_video_file(
+                        video,
+                        logo_file,
+                        dest,
+                        settings,
+                        position=position,
+                        size_pct=size_pct,
+                        opacity=opacity_pct / 100.0,
+                        margin_x_pct=margin_x,
+                        margin_y_pct=margin_y,
+                    )
+                except (FFmpegError, ValueError) as exc:
+                    st.error(str(exc))
+                except OSError:
+                    st.error("Could not write the video with logo. Check disk space and permissions.")
+    return None
+
+
 def upload_video_cropper(
     video: object,
     settings: Settings,
@@ -824,6 +1192,25 @@ def delete_movie_project(project_id: str) -> None:
     attached = st.session_state.get("editor_attachment")
     if attached and attached[0] == project_id:
         st.session_state.pop("editor_attachment", None)
+
+
+def delete_all_movie_projects() -> tuple[int, int]:
+    """Delete every non-active movie project in history. Returns (deleted_count, skipped_active_count)."""
+    deleted = 0
+    skipped = 0
+    dub_worker = _dub_worker()
+    for item in history_jobs():
+        pid = item.project.id
+        dub_job = dub_worker.get(pid)
+        if item.status in ACTIVE or (dub_job is not None and dub_job.status in DUB_ACTIVE):
+            skipped += 1
+            continue
+        try:
+            delete_movie_project(pid)
+            deleted += 1
+        except ValueError:
+            skipped += 1
+    return deleted, skipped
 
 
 @st.cache_resource
